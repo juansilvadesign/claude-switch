@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SyncOptions {
     pub dry_run: bool,
@@ -247,7 +248,7 @@ fn sync_source_entry(
             Ok(stage) => stage,
             Err(e) => return failed(e),
         };
-        match (linker.link)(source, &stage.path().join("skill")) {
+        match (linker.link)(source, &stage.directory.join("skill")) {
             Ok(()) => Some(stage),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return failed(e),
             Err(_) => return SyncAction::AlreadyCopied,
@@ -277,7 +278,7 @@ fn sync_source_entry(
         return failed(e);
     }
     let linked = match staged {
-        Some(stage) => fs::rename(stage.path().join("skill"), dest),
+        Some(stage) => fs::rename(stage.directory.join("skill"), dest),
         None => (linker.link)(source, dest),
     };
     let error = match linked {
@@ -332,15 +333,37 @@ fn lock_skills(backup_dir: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
-fn stage_skill(dest: &Path) -> io::Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(".sync-")
-        .tempdir_in(dest.parent().unwrap())
+struct SkillStage {
+    directory: PathBuf,
+}
+
+impl Drop for SkillStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn stage_skill(dest: &Path) -> io::Result<SkillStage> {
+    let parent = dest.parent().unwrap();
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let mut index = 0;
+    loop {
+        let directory = parent.join(format!(".sync-{pid}-{stamp}-{index}"));
+        match fs::create_dir(&directory) {
+            Ok(()) => return Ok(SkillStage { directory }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn copy_skill(source: &Path, dest: &Path) -> io::Result<()> {
     let stage = stage_skill(dest)?;
-    let copy = stage.path().join("skill");
+    let copy = stage.directory.join("skill");
     if fs::metadata(source)?.is_dir() {
         copy_dir_all_filtered(source, &copy, &[]).map_err(io::Error::other)?;
     } else {
