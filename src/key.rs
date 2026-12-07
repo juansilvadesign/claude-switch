@@ -2248,6 +2248,31 @@ mod tests {
     }
 
     #[test]
+    fn expanded_gateway_filter_keeps_owned_vertex_toggle_on_key_edit() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let env = json!({
+            "ANTHROPIC_BASE_URL":"https://gateway.example.com",
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH":"1",
+        });
+        fs::write(&path, serde_json::to_vec(&json!({"env":env})).unwrap()).unwrap();
+        let names = BTreeSet::from([
+            "ANTHROPIC_BASE_URL".into(),
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH".into(),
+        ]);
+        write_manifest(&manager.base_dir, "n", &names).unwrap();
+
+        set_key(&manager, "n", "SYNTHETICKEY", &executable, false, now()).unwrap();
+
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(settings["env"], env);
+        assert_eq!(
+            read_manifest(&manager.base_dir, "n").unwrap().unwrap(),
+            names
+        );
+    }
+
+    #[test]
     fn invalid_manifest_refuses_set_before_storing_key() {
         // Known-bad: guessing owned env names from an invalid manifest can erase foreign settings.
         let (_tmp, manager, executable) = manager_with_profile();

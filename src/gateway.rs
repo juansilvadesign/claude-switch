@@ -29,8 +29,15 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 pub fn credential_name(name: &str) -> bool {
-    // This documented setting is a Boolean toggle, not an auth value.
-    if name.eq_ignore_ascii_case("CLAUDE_CODE_SKIP_BEDROCK_AUTH") {
+    // These provider toggles control authentication without supplying credentials.
+    let upper = name.to_ascii_uppercase();
+    if upper
+        .strip_prefix("CLAUDE_CODE_SKIP_")
+        .and_then(|name| name.strip_suffix("_AUTH"))
+        .is_some_and(|provider| {
+            !provider.is_empty() && provider.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    {
         return false;
     }
     const JOINED: &[&str] = &[
@@ -452,6 +459,45 @@ mod tests {
         ] {
             assert!(!credential_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn expanded_gateway_filter_keeps_provider_auth_skip_toggles() {
+        for name in [
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+            "claude_code_skip_vertex_auth",
+        ] {
+            assert!(!credential_name(name), "{name}");
+        }
+        for name in [
+            "CLAUDE_CODE_SKIP_AUTH_TOKEN",
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH_TOKEN",
+            "X_SKIP_VERTEX_AUTH",
+            "CLAUDE_CODE_SKIP__AUTH",
+            "CLAUDE_CODE_SKIP_VERTEX_EXTRA_AUTH",
+        ] {
+            assert!(credential_name(name), "{name}");
+        }
+        let input = r#"{"ANTHROPIC_BASE_URL":"https://gateway.example.com","CLAUDE_CODE_SKIP_VERTEX_AUTH":"1"}"#;
+        let GatewayInput::Json {
+            settings, dropped, ..
+        } = parse_gateway_input(input).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(settings["CLAUDE_CODE_SKIP_VERTEX_AUTH"], "1");
+        assert!(dropped.is_empty());
+
+        let unsafe_value = input.replace("\"1\"", "\"sk-synthetic-canary\"");
+        let GatewayInput::Json {
+            settings, dropped, ..
+        } = parse_gateway_input(&unsafe_value).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert!(!settings.contains_key("CLAUDE_CODE_SKIP_VERTEX_AUTH"));
+        assert_eq!(dropped, ["CLAUDE_CODE_SKIP_VERTEX_AUTH (key-like value)"]);
     }
 
     #[test]
