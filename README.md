@@ -109,6 +109,8 @@ On a terminal, `key set` then asks for a gateway base URL or the provider's sett
 
 The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`.
 
+The helper command uses POSIX shell quoting because Claude Code invokes it through a shell. On Windows, cswitch keeps the original path spelling (for example, `C:\Tools\cswitch.exe` with POSIX quoting). Windows helper execution is unverified.
+
 `key print` is a hidden command used only by Claude Code's helper. It refuses to print to a terminal and refuses an exposed key file on Unix. `cswitch info` and the TUI show the active authentication source; API-billed rows in `cswitch list` show `api` instead of plan limits.
 
 ## Codex profiles
