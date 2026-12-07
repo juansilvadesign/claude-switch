@@ -2197,6 +2197,35 @@ mod tests {
 
     // ── Test helpers ──────────────────────────────────────────────────────────
 
+    #[cfg(unix)]
+    fn write_fake_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A concurrent fork can briefly retain the write descriptor. Once
+        // this probe execs, the unchanged script can be invoked safely.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Command::new(path).arg("--prime").spawn() {
+                Ok(mut child) => {
+                    child.wait().expect("wait for fake Claude executable probe");
+                    return;
+                }
+                Err(error) if error.raw_os_error() == Some(26) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!(
+                    "could not prime fake Claude executable {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+    }
+
     /// Construct a ProfileManager fully isolated inside a temp directory.
     fn make_manager(tmp: &TempDir) -> ProfileManager {
         let base_dir = tmp.path().join(".claude-switch");
@@ -2536,8 +2565,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn profile_names_refuse_new_names_outside_the_portable_set() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDir::new().unwrap();
         let mgr = make_manager(&tmp);
         let source = make_claude_dir(&tmp.path().join("source"), "safe@example.com");
@@ -2545,17 +2572,15 @@ mod tests {
         let marker = tmp.path().join("claude-ran");
         let script = format!(
             r#"#!/bin/sh
-printf '%s' ran > {marker}
 case "$2" in
-  login) printf '%s' '{{"oauthAccount":{{"emailAddress":"config@example.com"}}}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
-  status) printf '%s' '{{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}}' ;;
+  login) printf '%s' ran > {marker}; printf '%s' '{{"oauthAccount":{{"emailAddress":"config@example.com"}}}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+  status) printf '%s' ran > {marker}; printf '%s' '{{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}}' ;;
   *) exit 1 ;;
 esac
 "#,
             marker = shell_quote(&marker.to_string_lossy()),
         );
-        fs::write(&fake, script).unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        write_fake_executable(&fake, &script);
 
         for name in ["work.2", "café", "two words", "a+b"] {
             assert!(mgr.add_profile_from(name, &source).is_err(), "add: {name}");
@@ -3042,11 +3067,8 @@ esac
     #[cfg(unix)]
     #[test]
     fn claude_login_uses_config_email_only_with_missing_identity_evidence() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDir::new().unwrap();
         let mgr = make_manager(&tmp);
-        let fake = tmp.path().join("fake-claude");
         for (name, status, status_exit, accepted) in [
             (
                 "missing-email",
@@ -3067,8 +3089,8 @@ esac
                 "#!/bin/sh\ncase \"$2\" in\n  login) printf '%s' '{config}' > \"$CLAUDE_CONFIG_DIR/.claude.json\" ;;\n  status) printf '%s' '{status}'; exit {status_exit} ;;\n  *) exit 1 ;;\nesac\n",
                 config = r#"{"oauthAccount":{"emailAddress":"config@example.com"}}"#,
             );
-            fs::write(&fake, script).unwrap();
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+            let fake = tmp.path().join(format!("fake-{name}"));
+            write_fake_executable(&fake, &script);
 
             let outcome = mgr.login_profile_with_executable(
                 name,
@@ -3098,12 +3120,10 @@ esac
     #[cfg(unix)]
     #[test]
     fn claude_login_prefers_status_email_over_config_email() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDir::new().unwrap();
         let mgr = make_manager(&tmp);
         let fake = tmp.path().join("fake-claude");
-        fs::write(
+        write_fake_executable(
             &fake,
             r#"#!/bin/sh
 case "$2" in
@@ -3112,8 +3132,7 @@ case "$2" in
   *) exit 1 ;;
 esac
 "#,
-        ).unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let outcome = mgr
             .login_profile_with_executable(
