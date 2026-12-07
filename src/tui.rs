@@ -108,7 +108,7 @@ pub struct App {
     selected_in_use: Option<u64>,
     /// Top-level files that exist only in an Antigravity profile HOME.
     /// Captured when the delete dialog opens.
-    selected_local_entries: Vec<String>,
+    selected_local_entries: Result<Vec<String>, String>,
     /// Whether the selected profile holds conversation content that a refresh
     /// would destroy. Resolved alongside `selected_in_use`, for the same
     /// reason: the confirmation should name every consequence, not just the
@@ -288,7 +288,7 @@ impl App {
             claude_dir_found,
             current_account: None,
             selected_in_use: None,
-            selected_local_entries: Vec::new(),
+            selected_local_entries: Ok(Vec::new()),
             selected_has_history: false,
             selected_has_key: false,
             pending: None,
@@ -858,9 +858,15 @@ impl App {
                     self.selected_local_entries = self
                         .selected_profile()
                         .filter(|profile| profile.tool == Tool::Antigravity)
-                        .and_then(|profile| self.manager.agy_farm_health(&profile.name).ok())
-                        .map(|health| health.local)
-                        .unwrap_or_default();
+                        .map_or_else(
+                            || Ok(Vec::new()),
+                            |profile| {
+                                self.manager
+                                    .agy_farm_health(&profile.name)
+                                    .map(|health| health.local)
+                                    .map_err(|error| error.to_string())
+                            },
+                        );
                     self.mode = Mode::ConfirmDelete;
                 }
             }
@@ -1134,6 +1140,9 @@ impl App {
     fn handle_confirm_delete(&mut self, code: KeyCode) -> Result<()> {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if self.selected_local_entries.is_err() {
+                    return Ok(());
+                }
                 if let Some(p) = self.selected_profile() {
                     let name = p.name.clone();
                     match self.manager.remove_profile(&name) {
@@ -2024,12 +2033,24 @@ impl App {
             lines.push(Line::from(""));
         }
 
-        if !self.selected_local_entries.is_empty() {
+        if let Err(error) = &self.selected_local_entries {
+            lines.push(Line::from(Span::styled(
+                "  HOME could not be checked.",
+                Style::default().fg(DANGER).bold(),
+            )));
+            let error = crate::agy::sanitize_local_name(error);
+            let detail = ellipsize_dialog_name(&error, popup_width.saturating_sub(6) as usize);
+            lines.push(Line::from(format!("  {detail}")));
+            lines.push(Line::from("  Use --force in the CLI to remove it."));
+            lines.push(Line::from(""));
+        } else if let Ok(entries) = &self.selected_local_entries
+            && !entries.is_empty()
+        {
             lines.push(Line::from(Span::styled(
                 "  Local HOME entries:",
                 Style::default().fg(DANGER).bold(),
             )));
-            let mut names = self.selected_local_entries.clone();
+            let mut names = entries.clone();
             names.sort();
             let max_name_chars = popup_width.saturating_sub(6) as usize;
             for name in names.iter().take(5) {
@@ -2057,13 +2078,17 @@ impl App {
             lines.push(Line::from(""));
         }
 
-        lines.push(Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled("y", Style::default().fg(DANGER).bold()),
-            Span::styled(" confirm   ", Style::default().fg(DIM)),
-            Span::styled("any other key", Style::default().fg(ACCENT).bold()),
-            Span::styled(" cancel", Style::default().fg(DIM)),
-        ]));
+        if self.selected_local_entries.is_err() {
+            lines.push(Line::from("  Esc cancel"));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled("y", Style::default().fg(DANGER).bold()),
+                Span::styled(" confirm   ", Style::default().fg(DIM)),
+                Span::styled("any other key", Style::default().fg(ACCENT).bold()),
+                Span::styled(" cancel", Style::default().fg(DIM)),
+            ]));
+        }
 
         let area = centered_rect(80, lines.len() as u16 + 2, f.area());
         f.render_widget(Clear, area);
@@ -3623,6 +3648,35 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn agy_remove_requires_force_when_tui_cannot_check_home() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        let registry_path = app.manager.base_dir.join("registry.json");
+        let original = serde_json::to_vec(&registry).unwrap();
+        fs::write(&registry_path, &original).unwrap();
+        app.refresh().unwrap();
+        let profile_dir = app.manager.profile_dir("g");
+        fs::create_dir(&profile_dir).unwrap();
+        fs::write(profile_dir.join("sentinel"), b"profile bytes").unwrap();
+
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+        let display = render_text(&mut app);
+        assert!(display.contains("HOME could not be checked"), "{display}");
+        assert!(display.contains("HOME is not a directory"), "{display}");
+        app.handle_confirm_delete(KeyCode::Char('y')).unwrap();
+
+        assert_eq!(
+            fs::read(profile_dir.join("sentinel")).unwrap(),
+            b"profile bytes"
+        );
+        assert_eq!(fs::read(registry_path).unwrap(), original);
     }
 
     #[test]

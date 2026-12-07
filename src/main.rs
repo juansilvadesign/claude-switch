@@ -686,8 +686,10 @@ fn remove_profile_with_usage(
     if profile.tool == Tool::Antigravity && !force {
         let local = manager
             .agy_farm_health(name)
-            .map(|health| health.local)
-            .unwrap_or_default();
+            .map_err(|error| anyhow::anyhow!(
+                "Profile '{name}' HOME could not be checked: {error}. Run: cswitch remove {name} --force"
+            ))?
+            .local;
         if !local.is_empty() {
             anyhow::bail!(
                 "Profile '{name}' has local HOME entries: {}. Removing the profile deletes them. Run: cswitch remove {name} --force",
@@ -780,8 +782,8 @@ mod agy_remove_tests {
     }
 
     #[test]
-    fn agy_remove_accepts_missing_or_linked_home_without_force() {
-        // Known-bad: propagating farm_health errors blocks removal of an unreadable farm.
+    fn agy_remove_requires_force_for_missing_or_linked_home() {
+        // A missing or linked HOME also means its local entries could not be checked.
         for linked in [false, true] {
             let (tmp, manager) = setup(Tool::Antigravity);
             let home = manager.profile_dir("g").join("home");
@@ -792,13 +794,57 @@ mod agy_remove_tests {
                 fs::write(outside.join("keep"), b"outside intact").unwrap();
                 symlink(&outside, &home).unwrap();
             }
-            remove_profile_with_usage(&manager, "g", false, false, None).unwrap();
+            let error = remove_profile_with_usage(&manager, "g", false, false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("HOME could not be checked"), "{error}");
+            assert!(manager.get_profile("g").is_ok());
+            assert!(manager.profile_dir("g").is_dir());
+            remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
             assert!(manager.get_profile("g").is_err());
             assert!(!manager.profile_dir("g").exists());
             if linked {
                 assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside intact");
             }
         }
+    }
+
+    #[test]
+    fn agy_remove_requires_force_for_an_unreadable_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, manager) = setup(Tool::Antigravity);
+        let profile = manager.profile_dir("g");
+        let home = profile.join("home");
+        let real = tmp.path().join("fake-real-home");
+        fs::create_dir_all(real.join("work/nested")).unwrap();
+        fs::write(real.join("work/nested/entry"), b"keep these bytes").unwrap();
+        fs::write(real.join("top"), b"keep these too").unwrap();
+        agy::link_farm(&real, &profile).unwrap();
+        fs::write(home.join("local"), b"local bytes").unwrap();
+        let registry = manager.base_dir.join("registry.json");
+        let original = fs::read(&registry).unwrap();
+        let permissions = fs::metadata(&home).unwrap().permissions();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0)).unwrap();
+
+        let result = remove_profile_with_usage(&manager, "g", false, false, None);
+        fs::set_permissions(&home, permissions).unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("HOME could not be checked"), "{error}");
+        assert!(error.contains("cswitch remove g --force"), "{error}");
+        assert_eq!(fs::read(registry).unwrap(), original);
+        assert_eq!(fs::read(home.join("local")).unwrap(), b"local bytes");
+        assert_eq!(fs::read_link(home.join("work")).unwrap(), real.join("work"));
+
+        remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
+        assert!(!profile.exists());
+        assert!(manager.get_profile("g").is_err());
+        assert_eq!(
+            fs::read(real.join("work/nested/entry")).unwrap(),
+            b"keep these bytes"
+        );
+        assert_eq!(fs::read(real.join("top")).unwrap(), b"keep these too");
     }
 
     #[test]
