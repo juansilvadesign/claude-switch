@@ -185,26 +185,33 @@ fn request(
     }
 }
 
+const MAX_TITLE_CHARS: usize = 200;
+
 fn title(row: &Value, message: &Value) -> Option<(String, String)> {
     let kind = string(row, "type")?;
-    match kind {
-        "custom-title" => string(row, "customTitle")
-            .or_else(|| string(row, "title"))
-            .map(|value| (value.to_string(), "rename".to_string())),
-        "ai-title" => string(row, "title")
-            .or_else(|| string(row, "aiTitle"))
-            .map(|value| (value.to_string(), "ai-title".to_string())),
-        "system" if string(row, "subtype") == Some("ai-title") => string(row, "title")
-            .or_else(|| string(row, "aiTitle"))
-            .map(|value| (value.to_string(), "ai-title".to_string())),
-        "user" => {
-            let content = message.get("content")?.as_str()?;
-            content
-                .strip_prefix("/rename ")
-                .map(|value| (value.trim().to_string(), "rename".to_string()))
-        }
-        _ => None,
-    }
+    let (value, source) = match kind {
+        "custom-title" => (
+            string(row, "customTitle").or_else(|| string(row, "title"))?,
+            "rename",
+        ),
+        "ai-title" => (
+            string(row, "title").or_else(|| string(row, "aiTitle"))?,
+            "ai-title",
+        ),
+        "system" if string(row, "subtype") == Some("ai-title") => (
+            string(row, "title").or_else(|| string(row, "aiTitle"))?,
+            "ai-title",
+        ),
+        "user" => (
+            string(message, "content")?.strip_prefix("/rename ")?.trim(),
+            "rename",
+        ),
+        _ => return None,
+    };
+    Some((
+        value.chars().take(MAX_TITLE_CHARS).collect(),
+        source.to_string(),
+    ))
 }
 
 fn cost(row: &Value) -> Option<CostState> {

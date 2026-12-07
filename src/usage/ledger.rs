@@ -888,6 +888,31 @@ mod tests {
     }
 
     #[test]
+    fn ingested_session_titles_are_capped_at_two_hundred_characters() {
+        let (_tmp, store, projects) = setup();
+        let long = "é".repeat(10_000);
+        let lines = [
+            json!({"type":"user","sessionId":"sample","message":{"content":format!("/rename {long}")}}),
+            json!({"type":"custom-title","sessionId":"sample","customTitle":long}),
+            json!({"type":"system","subtype":"ai-title","sessionId":"sample","aiTitle":long}),
+        ];
+        let text = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        fs::write(projects.join("titles.jsonl"), text).unwrap();
+
+        store.ingest().unwrap();
+
+        let ledger = store.load().unwrap();
+        let titles = &ledger.sessions[0].titles;
+        assert_eq!(titles.len(), 3);
+        for title in titles {
+            assert_eq!(title.value, "é".repeat(200));
+        }
+    }
+
+    #[test]
     fn prompt_and_tool_input_canary_never_enters_ledger() {
         // Known-bad: serializing message content or raw file_path, path, and
         // notebook_path tool values leaks prompts and tool-input paths.
