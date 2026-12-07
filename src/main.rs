@@ -637,6 +637,45 @@ mod tests {
     }
 
     #[test]
+    fn sync_refuses_to_recreate_a_missing_profile_during_sync_all() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let claude_home = home.join(".claude");
+        let manager =
+            ProfileManager::with_paths(home.join(".claude-switch"), claude_home.clone()).unwrap();
+        let seed = home.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        manager.add_profile_from("missing", &seed).unwrap();
+        manager.add_profile_from("good", &seed).unwrap();
+        fs::remove_dir_all(manager.profile_dir("missing")).unwrap();
+        fs::create_dir_all(claude_home.join("skills")).unwrap();
+        fs::write(claude_home.join("skills/alpha"), "shared").unwrap();
+        let opts = SyncOptions {
+            dry_run: false,
+            adopt: Vec::new(),
+        };
+
+        let (output, failed) = sync_profile_blocks(
+            &manager,
+            &["missing".into(), "good".into()],
+            &opts,
+            home,
+            true,
+        )
+        .unwrap();
+
+        assert!(failed);
+        assert!(output.starts_with("missing:\n  error: Profile directory"));
+        assert!(output.contains("Re-add it with: cswitch add missing"));
+        assert!(output.contains("\ngood:\n"));
+        assert_eq!(
+            fs::read(manager.profile_dir("good").join("skills/alpha")).unwrap(),
+            b"shared"
+        );
+        assert!(!manager.profile_dir("missing").exists());
+    }
+
+    #[test]
     fn sync_all_reports_one_profile_error_and_continues_to_the_next() {
         // Propagating the first Err would skip later profiles.
         let tmp = TempDir::new().unwrap();

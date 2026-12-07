@@ -255,11 +255,23 @@ impl ProfileManager {
         self.profiles_dir.join(name)
     }
 
+    fn require_profile_dir(&self, name: &str) -> Result<PathBuf> {
+        let profile_dir = self.profile_dir(name);
+        if !profile_dir.exists() {
+            bail!(
+                "Profile directory for '{}' not found. Re-add it with: cswitch add {}",
+                name,
+                name
+            );
+        }
+        Ok(profile_dir)
+    }
+
     pub fn sync_skills(&self, name: &str, opts: &SyncOptions) -> Result<SyncReport> {
         self.get_profile(name)?;
         skills_sync::sync_skills(
             &self.claude_home.join("skills"),
-            &self.profile_dir(name).join("skills"),
+            &self.require_profile_dir(name)?.join("skills"),
             &self.base_dir.join("backups/skills").join(name),
             opts,
         )
@@ -334,14 +346,7 @@ impl ProfileManager {
     }
 
     fn prepare_launch(&self, name: &str) -> Result<LaunchPreparation> {
-        let profile_dir = self.profile_dir(name);
-        if !profile_dir.exists() {
-            bail!(
-                "Profile directory for '{}' not found. Re-add it with: cswitch add {}",
-                name,
-                name
-            );
-        }
+        let profile_dir = self.require_profile_dir(name)?;
         let mut warnings = Vec::new();
         match self.sync_skills(
             name,
@@ -2245,6 +2250,28 @@ mod tests {
         let prepared = mgr.prepare_launch("work").unwrap();
         assert_eq!(prepared.profile_dir, mgr.profile_dir("work"));
         assert!(mgr.get_profile("work").unwrap().last_used.is_some());
+    }
+
+    #[test]
+    fn sync_refuses_to_recreate_a_missing_profile_directory() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "sync@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        fs::create_dir_all(mgr.claude_home.join("skills")).unwrap();
+        let profile = mgr.profile_dir("work");
+        fs::remove_dir_all(&profile).unwrap();
+        let opts = SyncOptions {
+            dry_run: false,
+            adopt: Vec::new(),
+        };
+
+        let result = mgr.sync_skills("work", &opts);
+
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("Re-add it with: cswitch add work"))
+        );
+        assert!(!profile.exists());
     }
 
     #[test]
