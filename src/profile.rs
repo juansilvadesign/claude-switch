@@ -96,12 +96,40 @@ impl ProfileManager {
         Ok(serde_json::from_str(&content)?)
     }
 
+    fn registry_destination(&self) -> Result<PathBuf> {
+        let mut path = self.registry_path.clone();
+        for _ in 0..40 {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = fs::read_link(&path)?;
+                    path = path
+                        .parent()
+                        .context("Registry path has no parent")?
+                        .join(target);
+                }
+                Ok(_) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("Too many symlinks resolving the registry path")
+    }
+
     fn save_registry(&self, registry: &Registry) -> Result<()> {
         let content = serde_json::to_string_pretty(registry)?;
+        let destination = self.registry_destination()?;
+        let parent = destination
+            .parent()
+            .context("Registry path has no parent")?;
+        let permissions = match fs::metadata(&destination) {
+            Ok(meta) => Some(meta.permissions()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let mut index = 0;
         let (temp_path, mut file) = loop {
-            let path = self.base_dir.join(format!(
+            let path = parent.join(format!(
                 ".registry.json.{}.{}.{}.tmp",
                 std::process::id(),
                 stamp,
@@ -118,10 +146,13 @@ impl ProfileManager {
             }
         };
         let result = (|| -> Result<()> {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp_path, &self.registry_path)?;
+            fs::rename(&temp_path, &destination)?;
             Ok(())
         })();
         if result.is_err() {
@@ -1339,6 +1370,56 @@ mod tests {
             Some("work@acme.com")
         );
         assert!(loaded.profiles["work"].last_used.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_registry_preserves_symlinks_to_existing_and_missing_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let target = elsewhere.join("real.json");
+        let intermediate = elsewhere.join("registry-link");
+        symlink("../elsewhere/registry-link", &mgr.registry_path).unwrap();
+        symlink("real.json", &intermediate).unwrap();
+
+        let src = make_claude_dir(&tmp.path().join("seed"), "registry@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        mgr.add_profile_from("personal", &src).unwrap();
+
+        assert_eq!(
+            fs::read_link(&mgr.registry_path).unwrap(),
+            Path::new("../elsewhere/registry-link")
+        );
+        assert_eq!(
+            fs::read_link(&intermediate).unwrap(),
+            Path::new("real.json")
+        );
+        let actual: Registry = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert!(actual.profiles.contains_key("work"));
+        assert!(actual.profiles.contains_key("personal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_registry_preserves_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        mgr.save_registry(&Registry::default()).unwrap();
+        fs::set_permissions(&mgr.registry_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        mgr.save_registry(&Registry::default()).unwrap();
+
+        let mode = fs::metadata(&mgr.registry_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     // ── add_profile_from ──────────────────────────────────────────────────────
