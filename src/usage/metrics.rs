@@ -297,20 +297,21 @@ pub struct LimitRow {
     pub weekly: Weekly,
 }
 pub fn history(dir: &Path) -> Vec<LimitRow> {
-    fs::read_to_string(dir.join("limits.jsonl"))
+    fs::read(dir.join("limits.jsonl"))
         .ok()
         .map(|data| {
-            data.lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
+            data.split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
                 .collect()
         })
         .unwrap_or_default()
 }
 pub fn append_history(dir: &Path, sources: &[super::ledger::Source]) -> anyhow::Result<()> {
     use crate::limits::{Limits, parse_limits, read_claude_json};
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let path = dir.join("limits.jsonl");
     let mut seen = history(dir);
+    let old_count = seen.len();
     for source in sources {
         let Ok(Some(claude)) = read_claude_json(&source.directory) else {
             continue;
@@ -343,13 +344,21 @@ pub fn append_history(dir: &Path, sources: &[super::ledger::Source]) -> anyhow::
             weekly,
         });
     }
-    let old = history(dir);
-    if seen.len() > old.len() {
+    if seen.len() > old_count {
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .open(path)?;
-        for row in &seen[old.len()..] {
+        if file.metadata()?.len() > 0 {
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != [b'\n'] {
+                file.write_all(b"\n")?;
+            }
+        }
+        for row in &seen[old_count..] {
             serde_json::to_writer(&mut file, row)?;
             file.write_all(b"\n")?
         }
@@ -1362,6 +1371,58 @@ mod persistence_tests {
             (1, 20, 2)
         );
     }
+    #[test]
+    fn history_append_recovers_after_a_truncated_final_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        fs::write(
+            profile.join(".claude.json"),
+            serde_json::json!({
+                "cachedUsageUtilization":{"fetchedAtMs":1893456000000_i64,
+                    "utilization":{"limits":[{"kind":"weekly_all","group":"weekly","percent":50,
+                        "resets_at":"2030-01-08T00:00:00Z"}]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sources = [Source {
+            profile: "new".into(),
+            directory: profile,
+        }];
+        let good = serde_json::json!({
+            "profile":"old", "fetched_at":"2029-12-31T00:00:00Z",
+            "weekly":{"percent":20.0,"resets_at":"2030-01-08T00:00:00Z"}
+        })
+        .to_string()
+            + "\n";
+
+        for (name, cut_line) in [
+            ("ascii", b"{\"profile\":\"incomplete".as_slice()),
+            ("utf8", b"{\"profile\":\"caf\xC3".as_slice()),
+        ] {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("limits.jsonl");
+            fs::write(&path, [good.as_bytes(), cut_line].concat()).unwrap();
+
+            append_history(&dir, &sources).unwrap();
+
+            let rows = history(&dir);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.profile.as_str())
+                    .collect::<Vec<_>>(),
+                ["old", "new"]
+            );
+            assert_eq!(rows[0].weekly.percent, 20.0);
+            assert_eq!(rows[1].weekly.percent, 50.0);
+            let repaired = fs::read(&path).unwrap();
+            append_history(&dir, &sources).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), repaired);
+        }
+    }
+
     #[test]
     fn history_deduplicates_and_never_writes_claude_json() {
         // Known-bad: appending the same snapshot twice or rewriting the source config.
