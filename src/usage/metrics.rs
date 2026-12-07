@@ -15,7 +15,7 @@ pub struct Hourly {
     pub generated_at: DateTime<Utc>,
     pub rows: Vec<Bucket>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bucket {
     pub profile: String,
     pub hour: DateTime<Utc>,
@@ -75,18 +75,33 @@ pub fn write(dir: &Path, ledger: &Ledger, now: DateTime<Utc>) -> anyhow::Result<
         b.cache_write_1h += r.cache_write_1h;
         b.cache_read += r.cache_read;
     }
-    atomic::write(
+    let rows = grouped.into_values().collect::<Vec<_>>();
+    if read(dir).is_some_and(|cache| cache.rows == rows) {
+        return Ok(());
+    }
+    atomic::write_private(
         &dir.join("hourly.json"),
         &serde_json::to_vec_pretty(&Hourly {
             version: 1,
             generated_at: now,
-            rows: grouped.into_values().collect(),
+            rows,
         })?,
     )
 }
 pub fn read(dir: &Path) -> Option<Hourly> {
-    let value: Hourly = serde_json::from_slice(&fs::read(dir.join("hourly.json")).ok()?).ok()?;
-    (value.version == 1).then_some(value)
+    let mut value: Hourly =
+        serde_json::from_slice(&fs::read(dir.join("hourly.json")).ok()?).ok()?;
+    if value.version != 1 {
+        return None;
+    }
+    // A cursor update or snapshot append is also evidence of a refresh,
+    // even when it did not change the hourly totals.
+    for name in ["cursors.json", "limits.jsonl"] {
+        if let Ok(modified) = fs::metadata(dir.join(name)).and_then(|meta| meta.modified()) {
+            value.generated_at = value.generated_at.max(DateTime::from(modified));
+        }
+    }
+    Some(value)
 }
 #[derive(Default, Clone, Debug)]
 pub struct Amount {
@@ -345,11 +360,14 @@ pub fn append_history(dir: &Path, sources: &[super::ledger::Source]) -> anyhow::
         });
     }
     if seen.len() > old_count {
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         if file.metadata()?.len() > 0 {
             let mut last = [0];
             file.seek(SeekFrom::End(-1))?;
@@ -1371,6 +1389,118 @@ mod persistence_tests {
             (1, 20, 2)
         );
     }
+    fn metric_store(tmp: &tempfile::TempDir) -> (Store, std::path::PathBuf) {
+        let profile = tmp.path().join("profile");
+        fs::create_dir_all(profile.join("projects")).unwrap();
+        let store = Store::new(
+            tmp.path().join("usage"),
+            vec![Source {
+                profile: "p".into(),
+                directory: profile.clone(),
+            }],
+        );
+        (store, profile)
+    }
+
+    fn write_metric_snapshot(profile: &Path, fetched_at_ms: i64) {
+        fs::write(
+            profile.join(".claude.json"),
+            serde_json::json!({
+                "cachedUsageUtilization":{"fetchedAtMs":fetched_at_ms,
+                    "utilization":{"limits":[{"kind":"weekly_all","group":"weekly","percent":50,
+                        "resets_at":"2030-01-08T00:00:00Z"}]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_metric_transcript(profile: &Path) {
+        fs::write(
+            profile.join("projects/request.jsonl"),
+            r#"{"type":"assistant","timestamp":"2030-01-01T00:01:00Z","sessionId":"s","requestId":"r","message":{"id":"m","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":20}}}"#.to_string() + "\n",
+        ).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_metric_files_keep_hourly_inode_without_new_requests() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = metric_store(&tmp);
+        write_metric_transcript(&profile);
+        store.ingest().unwrap();
+        let path = store.dir.join("hourly.json");
+        let inode = fs::metadata(&path).unwrap().ino();
+        let bytes = fs::read(&path).unwrap();
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn usage_metric_files_report_snapshot_refresh_without_rewriting_hourly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = metric_store(&tmp);
+        write_metric_transcript(&profile);
+        store.ingest().unwrap();
+        let path = store.dir.join("hourly.json");
+        let mut hourly: Hourly = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let old = Utc::now() - Duration::days(2);
+        hourly.generated_at = old;
+        let original = serde_json::to_vec_pretty(&hourly).unwrap();
+        fs::write(&path, &original).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(store.dir.join("cursors.json"))
+            .unwrap()
+            .set_modified(old.into())
+            .unwrap();
+
+        let fetched = Utc::now() - Duration::minutes(1);
+        write_metric_snapshot(&profile, fetched.timestamp_millis());
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(history(&store.dir).len(), 1);
+        assert!(read(&store.dir).unwrap().generated_at >= fetched);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_metric_files_are_private_on_ingest_and_purge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = metric_store(&tmp);
+        let limits = store.dir.join("limits.jsonl");
+        let hourly = store.dir.join("hourly.json");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        write_metric_snapshot(&profile, 1893456000000);
+        store.ingest().unwrap();
+        assert_eq!(mode(&limits), 0o600);
+
+        write_metric_transcript(&profile);
+        write_metric_snapshot(&profile, 1893456060000);
+        store.ingest().unwrap();
+        assert_eq!(mode(&hourly), 0o600);
+        assert_eq!(history(&store.dir).len(), 2);
+        for path in [&hourly, &limits] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert_eq!(mode(&hourly), 0o600);
+        assert_eq!(mode(&limits), 0o600);
+        billing::purge(&store, "p").unwrap();
+        assert!(history(&store.dir).is_empty());
+        assert_eq!(mode(&limits), 0o600);
+    }
+
     #[test]
     fn history_append_recovers_after_a_truncated_final_line() {
         let tmp = tempfile::tempdir().unwrap();
