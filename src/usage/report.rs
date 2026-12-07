@@ -1,5 +1,5 @@
 use super::attribute::{Attribution, Config, Labels, Resolver, load_config, load_labels};
-use super::ledger::{IngestReport, Ledger, Session, Store};
+use super::ledger::{IngestReport, Ledger, Session, Store, write_if_changed};
 use super::parse::Request;
 use super::rates::{Rates, cost, load_or_seed, read_or_seed};
 use crate::atomic;
@@ -197,7 +197,7 @@ fn write_summary(store: &Store, rows: &[ReportRow]) -> Result<()> {
             totals,
         })
         .collect::<Vec<_>>();
-    atomic::write(
+    write_if_changed(
         &store.dir.join("summary.json"),
         &serde_json::to_vec_pretty(&summary)?,
     )
