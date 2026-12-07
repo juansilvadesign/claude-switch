@@ -250,13 +250,13 @@ impl ProfileManager {
         if !registry.profiles.contains_key(name) {
             bail!("Profile '{}' not found.", name);
         }
-        registry.profiles.remove(name);
-        self.save_registry(&registry)?;
-
         let dest = self.profile_dir(name);
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
+        registry.profiles.remove(name);
+        self.save_registry(&registry)?;
+
         let backup_root = self.base_dir.join("backups/skills");
         let backup = backup_root.join(name);
         let lock = skills_sync::skill_lock_path(&backup);
@@ -1587,6 +1587,30 @@ mod tests {
                 .profiles
                 .contains_key("to-delete")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_profile_keeps_registration_when_directory_deletion_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "del@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        let blocked = mgr.profile_dir("work").join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("file"), "protected").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = mgr.remove_profile("work");
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err());
+        assert!(mgr.get_profile("work").is_ok());
+        mgr.remove_profile("work").unwrap();
+        assert!(!mgr.profile_dir("work").exists());
+        assert!(mgr.get_profile("work").is_err());
     }
 
     #[test]
