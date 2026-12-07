@@ -254,7 +254,11 @@ impl Store {
             .map(|(index, session)| ((session.profile.clone(), session.id.clone()), index))
             .collect::<HashMap<_, _>>();
         let mut sources = self.sources.clone();
-        sources.sort_by(|a, b| a.profile.cmp(&b.profile));
+        sources.sort_by(|a, b| {
+            (a.profile != "default")
+                .cmp(&(b.profile != "default"))
+                .then_with(|| a.profile.cmp(&b.profile))
+        });
         for source in sources {
             let mut files = Vec::new();
             transcript_files(&source.directory.join("projects"), &mut files)?;
@@ -387,6 +391,11 @@ impl Store {
                         if let Some(existing) = same_key.or(replay) {
                             report.duplicates += 1;
                             let old = &mut ledger.requests[existing];
+                            if old.profile != request.profile {
+                                // Copied history cannot replace a row from the source
+                                // that first supplied it.
+                                continue;
+                            }
                             let previous_touch_count = old.touch_count;
                             merge_touch_signals(old, &request);
                             let replace = if old.sidechain || request.sidechain {
@@ -481,11 +490,18 @@ impl Store {
             }
         });
         ledger.sessions.retain(|row| row.profile != profile);
-        ledger.cursors.files.retain(|path, _| {
-            !self.sources.iter().any(|source| {
-                source.profile == profile && Path::new(path).starts_with(&source.directory)
-            })
-        });
+        if before != ledger.requests.len() {
+            // Publish the cursor reset first so an interrupted purge can still
+            // recover rows from surviving sources, including legacy duplicates.
+            ledger.cursors.files.clear();
+        } else {
+            ledger.cursors.files.retain(|path, _| {
+                !self.sources.iter().any(|source| {
+                    source.profile == profile && Path::new(path).starts_with(&source.directory)
+                })
+            });
+        }
+        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
         self.save_data(&ledger, dirty_months)?;
         let mut labels = load_labels(&self.dir)?;
         labels.sessions.retain(|session, _| {
@@ -499,7 +515,6 @@ impl Store {
             save_json(&self.dir.join("labels.json"), &labels)?;
         }
         super::report::refresh_summary(self, &ledger)?;
-        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
         Ok(before - ledger.requests.len())
     }
 }
@@ -933,6 +948,92 @@ mod tests {
         assert_eq!(ledger.requests.len(), 1);
         assert_eq!(ledger.requests[0].output, 21);
         assert!(store.dir.join("requests/2030-02.jsonl").is_file());
+    }
+
+    fn copied_history_fixture() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = |name| tmp.path().join(name).join("projects/history.jsonl");
+        let default = history("default");
+        let alice = history("alice");
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        fs::write(&default, row("m1", "r1", "s1") + &row("m2", "r2", "s2")).unwrap();
+        fs::create_dir_all(alice.parent().unwrap()).unwrap();
+        fs::copy(&default, &alice).unwrap();
+        let store = Store::new(
+            tmp.path().join("usage"),
+            vec![
+                Source {
+                    profile: "alice".into(),
+                    directory: tmp.path().join("alice"),
+                },
+                Source {
+                    profile: "default".into(),
+                    directory: tmp.path().join("default"),
+                },
+            ],
+        );
+        (tmp, store)
+    }
+
+    #[test]
+    fn copied_history_prefers_default_to_a_named_copy() {
+        let (_tmp, store) = copied_history_fixture();
+
+        store.ingest().unwrap();
+
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.requests.len(), 2);
+        assert!(ledger.requests.iter().all(|row| row.profile == "default"));
+
+        let copy = store.sources[0].directory.join("projects/history.jsonl");
+        let streamed =
+            row("m1", "r1", "s1").replace("\"output_tokens\":20", "\"output_tokens\":21");
+        let mut writer = OpenOptions::new().append(true).open(copy).unwrap();
+        writer.write_all(streamed.as_bytes()).unwrap();
+        store.ingest().unwrap();
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|row| row.profile == "default")
+        );
+    }
+
+    #[test]
+    fn copied_history_is_recovered_from_surviving_source_after_purge() {
+        let (_tmp, mut store) = copied_history_fixture();
+        // Model a legacy ledger where Alice ingested first and the default
+        // cursor subsequently advanced past the same deduplicated requests.
+        let default = store.sources.pop().unwrap();
+        store.ingest().unwrap();
+        store.sources.push(default);
+        store.ingest().unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(before.requests.len(), 2);
+        assert!(before.requests.iter().all(|row| row.profile == "alice"));
+        assert_eq!(before.cursors.files.len(), 2);
+
+        assert_eq!(store.purge_profile("alice").unwrap(), 2);
+        store.sources.retain(|source| source.profile != "alice");
+        store.ingest().unwrap();
+
+        let after = store.load().unwrap();
+        assert_eq!(after.requests.len(), 2);
+        assert!(after.requests.iter().all(|row| row.profile == "default"));
+        assert_eq!(
+            after
+                .requests
+                .iter()
+                .map(|row| &row.key)
+                .collect::<Vec<_>>(),
+            before
+                .requests
+                .iter()
+                .map(|row| &row.key)
+                .collect::<Vec<_>>(),
+        );
     }
 
     #[test]
