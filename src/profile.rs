@@ -634,17 +634,22 @@ pub fn login_verdict(
     let email = status_json
         .get("email")
         .and_then(serde_json::Value::as_str)
+        .filter(|email| !email.trim().is_empty())
         .map(str::to_string);
+    let managed_console_key = status_json
+        .get("apiKeySource")
+        .and_then(serde_json::Value::as_str)
+        == Some("/login managed key");
     match method {
-        LoginMethod::ClaudeAi if email.is_some() => Ok(email),
-        LoginMethod::Console
-            if status_json
-                .get("apiKeySource")
-                .and_then(serde_json::Value::as_str)
-                == Some("/login managed key") =>
+        LoginMethod::ClaudeAi
+            if !managed_console_key
+                && status_json
+                    .get("authMethod")
+                    .is_none_or(|value| value.as_str() == Some("claude.ai")) =>
         {
             Ok(email)
         }
+        LoginMethod::Console if managed_console_key => Ok(email),
         _ => bail!("Claude did not report the requested login method."),
     }
 }
@@ -1156,6 +1161,23 @@ impl ProfileManager {
         email_hint: Option<&str>,
         method: LoginMethod,
     ) -> Result<LoginOutcome> {
+        self.login_profile_with_executable(
+            name,
+            include_history,
+            email_hint,
+            method,
+            "claude".as_ref(),
+        )
+    }
+
+    fn login_profile_with_executable(
+        &self,
+        name: &str,
+        include_history: bool,
+        email_hint: Option<&str>,
+        method: LoginMethod,
+        executable: &std::ffi::OsStr,
+    ) -> Result<LoginOutcome> {
         validate_new_profile_name(name)?;
         self.ensure_target_tool(name, Tool::Claude)?;
         let profile_dir = self.profiles_dir.join(name);
@@ -1208,7 +1230,7 @@ impl ProfileManager {
         // waits for the OAuth round-trip, and exits. Launching the full TUI
         // instead would leave the user to remember `/exit`, and would trip
         // Claude's nested-session guard when run from inside a Claude session.
-        let mut cmd = std::process::Command::new("claude");
+        let mut cmd = std::process::Command::new(executable);
         cmd.args(login_args(method, email_hint));
         let status = cmd
             .env("CLAUDE_CONFIG_DIR", &profile_dir)
@@ -1233,11 +1255,18 @@ impl ProfileManager {
             );
         }
 
-        // Ask Claude who it ended up as, rather than re-parsing the config we
-        // just sanitized. A successful exit code is not proof of a session.
-        let email =
-            read_login_status(&profile_dir).and_then(|json| login_verdict(method, &json).ok());
-        if email.is_none() {
+        // An explicit status verdict takes precedence over config metadata.
+        let status = read_login_status(&profile_dir, executable);
+        let email = match (method, status) {
+            (LoginMethod::ClaudeAi, None) => read_email_from_dir(&profile_dir).map(Some),
+            (LoginMethod::ClaudeAi, Some(json)) => login_verdict(method, &json)
+                .ok()
+                .and_then(|email| email.or_else(|| read_email_from_dir(&profile_dir)))
+                .map(Some),
+            (LoginMethod::Console, Some(json)) => login_verdict(method, &json).ok(),
+            (LoginMethod::Console, None) => None,
+        };
+        let Some(email) = email else {
             abort_login(&profile_dir, we_created_dir);
             bail!(
                 "Claude exited without an authenticated session, so profile '{}' was \
@@ -1245,11 +1274,9 @@ impl ProfileManager {
                 name,
                 name
             );
-        }
+        };
 
-        // Same Claude account under two profile names is legitimate (isolated
-        // settings, separate MCP trust), so this warns rather than fails.
-        let email = email.expect("login verdict checked");
+        // An account may be registered under several profile names.
         let same_account_as = match email.as_deref() {
             Some(e) => self.profiles_with_email(e, Tool::Claude)?,
             None => Vec::new(),
@@ -2102,17 +2129,17 @@ fn extract_windows_credentials() -> Option<String> {
 /// Ask Claude which account a profile is actually authenticated as.
 ///
 /// Authoritative where the config files are not: it reflects the live
-/// credential, not whatever metadata happens to be on disk. Returns `None` if
-/// the profile is logged out or the CLI is too old to have `auth status`.
-fn read_login_status(profile_dir: &Path) -> Option<serde_json::Value> {
-    let output = std::process::Command::new("claude")
+/// credential, not whatever metadata happens to be on disk. A logged-out
+/// status can be valid JSON even when the CLI exits unsuccessfully.
+fn read_login_status(
+    profile_dir: &Path,
+    executable: &std::ffi::OsStr,
+) -> Option<serde_json::Value> {
+    let output = std::process::Command::new(executable)
         .args(["auth", "status", "--json"])
         .env("CLAUDE_CONFIG_DIR", profile_dir)
         .output()
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
     serde_json::from_slice(&output.stdout).ok()
 }
 
@@ -2959,6 +2986,62 @@ mod tests {
             fs::read_to_string(&mgr.registry_path).unwrap(),
             registry_before
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_login_uses_config_email_only_with_missing_identity_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let fake = tmp.path().join("fake-claude");
+        for (name, status, status_exit, accepted) in [
+            (
+                "missing-email",
+                r#"{"loggedIn":true,"authMethod":"claude.ai"}"#,
+                0,
+                true,
+            ),
+            ("unreadable", "not JSON", 1, true),
+            ("logged-out", r#"{"loggedIn":false}"#, 1, false),
+            (
+                "wrong-method",
+                r#"{"loggedIn":true,"apiKeySource":"/login managed key"}"#,
+                0,
+                false,
+            ),
+        ] {
+            let script = format!(
+                "#!/bin/sh\ncase \"$2\" in\n  login) printf '%s' '{config}' > \"$CLAUDE_CONFIG_DIR/.claude.json\" ;;\n  status) printf '%s' '{status}'; exit {status_exit} ;;\n  *) exit 1 ;;\nesac\n",
+                config = r#"{"oauthAccount":{"emailAddress":"config@example.com"}}"#,
+            );
+            fs::write(&fake, script).unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let outcome = mgr.login_profile_with_executable(
+                name,
+                false,
+                None,
+                LoginMethod::ClaudeAi,
+                fake.as_os_str(),
+            );
+
+            if accepted {
+                assert_eq!(
+                    outcome.unwrap().email.as_deref(),
+                    Some("config@example.com")
+                );
+                assert_eq!(
+                    mgr.get_profile(name).unwrap().email.as_deref(),
+                    Some("config@example.com")
+                );
+            } else {
+                assert!(outcome.is_err());
+                assert!(mgr.get_profile(name).is_err());
+                assert!(!mgr.profile_dir(name).exists());
+            }
+        }
     }
 
     #[test]
