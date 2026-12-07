@@ -383,7 +383,7 @@ pub fn set_key_with_gateway(
 ) -> Result<SetOutcome> {
     let key = validate_key_input(input)?;
     precheck_set_key(manager, name, replace_helper)?;
-    let executable = fs::canonicalize(executable).context("Cannot resolve cswitch executable")?;
+    let executable = crate::exe::path_visible(executable);
     let helper = format!(
         "{} key print {name}",
         shell_quote(&executable.to_string_lossy())

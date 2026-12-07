@@ -1,5 +1,6 @@
 mod atomic;
 mod codex;
+mod exe;
 mod gateway;
 mod key;
 mod limits;
