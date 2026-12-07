@@ -63,6 +63,7 @@ pub struct Ledger {
     pub requests: Vec<Request>,
     pub sessions: Vec<Session>,
     pub cursors: Cursors,
+    pub malformed_rows: u64,
 }
 
 #[derive(Debug, Default)]
@@ -83,16 +84,22 @@ fn json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+fn jsonl<T: DeserializeOwned>(path: &Path, malformed_rows: &mut u64) -> Result<Vec<T>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let bytes = fs::read(path)?;
-    bytes
+    Ok(bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).map_err(Into::into))
-        .collect()
+        .filter_map(|line| match serde_json::from_slice(line) {
+            Ok(row) => Some(row),
+            Err(_) => {
+                *malformed_rows += 1;
+                None
+            }
+        })
+        .collect())
 }
 
 pub(super) fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -167,6 +174,7 @@ impl Store {
     pub fn load(&self) -> Result<Ledger> {
         let requests_dir = self.dir.join("requests");
         let mut requests = Vec::new();
+        let mut malformed_rows = 0;
         if requests_dir.exists() {
             let mut paths = fs::read_dir(requests_dir)?
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -174,13 +182,14 @@ impl Store {
                 .collect::<Vec<_>>();
             paths.sort();
             for path in paths {
-                requests.extend(jsonl(&path)?);
+                requests.extend(jsonl(&path, &mut malformed_rows)?);
             }
         }
         Ok(Ledger {
             requests,
-            sessions: jsonl(&self.dir.join("sessions.jsonl"))?,
+            sessions: jsonl(&self.dir.join("sessions.jsonl"), &mut malformed_rows)?,
             cursors: json_or_default(&self.dir.join("cursors.json"))?,
+            malformed_rows,
         })
     }
 
@@ -1034,6 +1043,38 @@ mod tests {
                 .map(|row| &row.key)
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn malformed_ledger_rows_are_counted_and_do_not_block_purge() {
+        let (tmp, mut store, projects) = setup();
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join("projects")).unwrap();
+        fs::write(projects.join("sample.jsonl"), row("m1", "r1", "s1")).unwrap();
+        fs::write(other.join("projects/other.jsonl"), row("m2", "r2", "s2")).unwrap();
+        store.sources.push(Source {
+            profile: "other".into(),
+            directory: other,
+        });
+        store.ingest().unwrap();
+        let month = store.dir.join("requests/2030-01.jsonl");
+        let rows = fs::read_to_string(&month).unwrap();
+        let (first, rest) = rows.split_once('\n').unwrap();
+        fs::write(&month, format!("{first}\ninvalid ledger row\n{rest}")).unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.is_ok());
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.requests.len(), 2);
+        assert_eq!(loaded.malformed_rows, 1);
+        let (report, _) = super::super::report::verify(&store).unwrap();
+        assert!(report.contains("1 unreadable lines"), "{report}");
+
+        assert_eq!(store.purge_profile("sample").unwrap(), 1);
+        let remaining = store.load().unwrap();
+        assert_eq!(remaining.malformed_rows, 0);
+        assert_eq!(remaining.requests.len(), 1);
+        assert_eq!(remaining.requests[0].profile, "other");
     }
 
     #[test]

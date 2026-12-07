@@ -216,7 +216,7 @@ fn footer(ledger: &Ledger, ingest: &IngestReport, rows: usize) -> Footer {
     Footer {
         requests_counted: rows,
         duplicates_collapsed: ledger.cursors.duplicates,
-        unreadable_lines: ledger.cursors.malformed + ingest.partial,
+        unreadable_lines: ledger.cursors.malformed + ledger.malformed_rows + ingest.partial,
         synthetic_skipped: ledger.cursors.synthetic_skipped,
         earliest_ingested: ledger
             .requests
