@@ -202,16 +202,12 @@ fn sync_source_entry(
         if let Err(e) = fs::create_dir_all(parent) {
             return failed(e);
         }
-        let lock_path = parent.join(format!(
-            ".{}.lock",
-            backup_dir.file_name().unwrap().to_string_lossy()
-        ));
         let lock = match fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path)
+            .open(skill_lock_path(backup_dir))
         {
             Ok(lock) => lock,
             Err(e) => return failed(e),
@@ -309,6 +305,11 @@ fn profile_only_action(path: &Path, source: &Path, dry_run: bool) -> SyncAction 
         };
     }
     SyncAction::ProfileOnly
+}
+
+pub(crate) fn skill_lock_path(backup_dir: &Path) -> PathBuf {
+    let name = backup_dir.file_name().unwrap().to_string_lossy();
+    backup_dir.with_file_name(format!(".{name}.lock"))
 }
 
 fn available_backup_path(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {

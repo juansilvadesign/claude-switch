@@ -219,12 +219,27 @@ impl ProfileManager {
         if !registry.profiles.contains_key(name) {
             bail!("Profile '{}' not found.", name);
         }
-        let dest = self.profiles_dir.join(name);
+        registry.profiles.remove(name);
+        self.save_registry(&registry)?;
+
+        let dest = self.profile_dir(name);
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
-        registry.profiles.remove(name);
-        self.save_registry(&registry)
+        let backup_root = self.base_dir.join("backups/skills");
+        let backup = backup_root.join(name);
+        let lock = skills_sync::skill_lock_path(&backup);
+        for (path, result) in [
+            (&backup, fs::remove_dir_all(&backup)),
+            (&lock, fs::remove_file(&lock)),
+        ] {
+            if let Err(e) = result
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cswitch: warning: could not remove {}: {e}", path.display());
+            }
+        }
+        Ok(())
     }
 
     pub fn get_profile(&self, name: &str) -> Result<Profile> {
@@ -1477,6 +1492,28 @@ mod tests {
                 .profiles
                 .contains_key("to-delete")
         );
+    }
+
+    #[test]
+    fn remove_profile_cleans_up_only_its_skill_backups_and_lock() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "del@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        mgr.add_profile_from("work-2", &src).unwrap();
+        let root = mgr.base_dir.join("backups/skills");
+        for name in ["work", "work-2"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("skill"), "saved skill").unwrap();
+            fs::write(root.join(format!(".{name}.lock")), "").unwrap();
+        }
+
+        mgr.remove_profile("work").unwrap();
+
+        assert!(!root.join("work").exists());
+        assert!(!root.join(".work.lock").exists());
+        assert!(root.join("work-2/skill").is_file());
+        assert!(root.join(".work-2.lock").is_file());
     }
 
     #[test]
