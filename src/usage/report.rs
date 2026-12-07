@@ -471,10 +471,12 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
     } else {
         load_or_seed(&store.dir)?
     };
-    let mut grouped = BTreeMap::<(String, String, String), Vec<&Request>>::new();
+    let mut grouped = BTreeMap::<(&str, &str), BTreeMap<&str, Vec<&Request>>>::new();
     for row in &ledger.requests {
         grouped
-            .entry((row.profile.clone(), row.session.clone(), row.model.clone()))
+            .entry((&row.profile, &row.session))
+            .or_default()
+            .entry(&row.model)
             .or_default()
             .push(row);
     }
@@ -490,14 +492,14 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
         cost_state_sessions += 1;
         let checked_before = checked;
         let name = format!("{} {}", session.profile, session.id);
-        let session_requests = ledger
-            .requests
-            .iter()
-            .filter(|row| row.profile == session.profile && row.session == session.id)
-            .collect::<Vec<_>>();
-        if session_requests.iter().any(|row| {
-            row.web_searches > 0 || row.web_fetches > 0 || row.speed.as_deref() == Some("fast")
-        }) {
+        let models = grouped.get(&(session.profile.as_str(), session.id.as_str()));
+        if models
+            .into_iter()
+            .flat_map(|models| models.values().flatten())
+            .any(|row| {
+                row.web_searches > 0 || row.web_fetches > 0 || row.speed.as_deref() == Some("fast")
+            })
+        {
             output.push_str(&format!(
                 "  {name}: excluded (web tools or fast requests)\n"
             ));
@@ -505,9 +507,7 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
         }
         for (model, expected) in &state.models {
             let model_name = format!("{name} {model}");
-            let Some(requests) =
-                grouped.get(&(session.profile.clone(), session.id.clone(), model.clone()))
-            else {
+            let Some(requests) = models.and_then(|models| models.get(model.as_str())) else {
                 let category = if model.contains("haiku") {
                     "background Haiku"
                 } else {
@@ -729,6 +729,62 @@ mod tests {
         assert_eq!(exit_code, 1, "{bad}");
         assert!(bad.contains("FAIL rate check"));
         assert_eq!(fs::read(store.dir.join("rates.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn verify_preserves_output_across_profiles_and_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = ["alpha", "zeta"]
+            .into_iter()
+            .map(|profile| {
+                let directory = tmp.path().join(profile);
+                fs::create_dir_all(directory.join("projects")).unwrap();
+                Source {
+                    profile: profile.into(),
+                    directory,
+                }
+            })
+            .collect::<Vec<_>>();
+        let assistant = |profile, speed| {
+            json!({"type":"assistant","timestamp":"2030-01-01T12:00:00Z","sessionId":"shared",
+                "requestId":profile,"message":{"id":profile,"model":"claude-sonnet-5",
+                "usage":{"input_tokens":10,"output_tokens":20,"speed":speed}}})
+        };
+        let state = |session| {
+            json!({"type":"cost-state","sessionId":session,
+                "modelUsage":{"claude-sonnet-5":{"inputTokens":10,"outputTokens":20,"costUSD":0.00022}}})
+        };
+        fs::write(
+            sources[0].directory.join("projects/shared.jsonl"),
+            format!("{}\n{}\n", assistant("alpha", "standard"), state("shared")),
+        )
+        .unwrap();
+        fs::write(
+            sources[1].directory.join("projects/shared.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                assistant("zeta", "fast"),
+                state("shared"),
+                state("unflushed")
+            ),
+        )
+        .unwrap();
+        let store = Store::new(tmp.path().join("usage"), sources);
+
+        let (output, exit_code) = verify(&store).unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(
+            output,
+            concat!(
+                "Cost-state verification (API-equivalent USD):\n",
+                "  alpha shared claude-sonnet-5: OK $0.0002 vs $0.0002\n",
+                "  zeta shared: excluded (web tools or fast requests)\n",
+                "  zeta unflushed claude-sonnet-5: no transcript requests (resumed/unflushed session)\n",
+                "Cost-state sessions 3; checked sessions 1; rate checks 1; failed 0.\n",
+                "2 requests counted · 0 duplicates collapsed · 0 unreadable lines · 0 synthetic skipped · earliest ingested 2030-01-01 12:00 UTC\n",
+            )
+        );
     }
 
     #[test]
