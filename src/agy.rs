@@ -1,9 +1,12 @@
 //! Antigravity profile HOME management. All inputs are explicit paths or bytes.
 
+#[cfg(unix)]
 use crate::atomic;
 use crate::codex::jwt_claims;
 use crate::profile::{copy_dir_all_filtered, copy_symlink};
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
