@@ -40,11 +40,15 @@ impl Cli {
         let raw: Vec<OsString> = input.into_iter().map(Into::into).collect();
         let mut cli = <Self as Parser>::try_parse_from(raw.clone())?;
         if let Some(Commands::Use { args, .. }) = &mut cli.command {
-            // Clap consumes the `--` separator. Claude must receive it as typed.
+            // Only the first argument after the profile can be cswitch's separator.
             if let Some(use_index) = raw.iter().enumerate().skip(1).find_map(|(index, part)| {
                 if part == "use" { Some(index) } else { None }
             }) {
-                *args = raw.iter().skip(use_index + 2).cloned().collect();
+                let trailing = &raw[use_index + 2..];
+                *args = trailing
+                    .strip_prefix(&[OsString::from("--")])
+                    .unwrap_or(trailing)
+                    .to_vec();
             }
         }
         Ok(cli)
@@ -539,12 +543,20 @@ mod tests {
     }
 
     #[test]
-    fn use_passes_double_dash_verbatim() {
-        // Clap normally consumes its own argument separator.
+    fn use_drops_only_the_separator_after_the_profile() {
         assert_eq!(
             use_args(&["cswitch", "use", "personal", "--", "-p", "two words"]),
-            ["--", "-p", "two words"]
+            ["-p", "two words"]
         );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "--", "--", "x"]),
+            ["--", "x"]
+        );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "-p", "--", "x"]),
+            ["-p", "--", "x"]
+        );
+        assert!(use_args(&["cswitch", "use", "personal", "--"]).is_empty());
     }
 
     #[test]
