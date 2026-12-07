@@ -1,3 +1,4 @@
+use crate::profile::copy_dir_all_filtered;
 use anyhow::{Result, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, HashSet};
@@ -15,6 +16,8 @@ pub struct SyncOptions {
 pub enum SyncAction {
     Linked,
     AlreadyLinked,
+    Copied { backup: Option<PathBuf> },
+    AlreadyCopied,
     Migrated { backup: PathBuf },
     Adopted { backup: PathBuf },
     Diverged,
@@ -43,12 +46,36 @@ impl SyncReport {
     }
 }
 
+struct SkillLinker<'a> {
+    link: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    copy_on_failure: bool,
+}
+
 /// Reconcile one profile's skills against explicit paths. The source is read only.
 pub fn sync_skills(
     source: &Path,
     profile_skills: &Path,
     backup_dir: &Path,
     opts: &SyncOptions,
+) -> Result<SyncReport> {
+    sync_skills_with(
+        source,
+        profile_skills,
+        backup_dir,
+        opts,
+        &SkillLinker {
+            link: &create_link,
+            copy_on_failure: cfg!(windows),
+        },
+    )
+}
+
+fn sync_skills_with(
+    source: &Path,
+    profile_skills: &Path,
+    backup_dir: &Path,
+    opts: &SyncOptions,
+    linker: &SkillLinker<'_>,
 ) -> Result<SyncReport> {
     if !source.is_absolute() {
         bail!("skills source must be an absolute path");
@@ -99,6 +126,7 @@ pub fn sync_skills(
             opts.adopt.iter().any(|adopt| OsStr::new(adopt) == name),
             opts.dry_run,
             false,
+            linker,
         );
         report.entries.push(SyncEntry {
             name: name.to_string_lossy().into_owned(),
@@ -161,6 +189,7 @@ fn sync_source_entry(
     adopt: bool,
     dry_run: bool,
     locked: bool,
+    linker: &SkillLinker<'_>,
 ) -> SyncAction {
     let meta = match fs::symlink_metadata(dest) {
         Ok(meta) => meta,
@@ -168,9 +197,20 @@ fn sync_source_entry(
             if dry_run {
                 return SyncAction::Linked;
             }
-            return match create_link(source, dest) {
+            return match (linker.link)(source, dest) {
                 Ok(()) => SyncAction::Linked,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => recheck_link(source, dest, e),
+                Err(_) if linker.copy_on_failure && !locked => {
+                    let _lock = match lock_skills(backup_dir) {
+                        Ok(lock) => lock,
+                        Err(e) => return failed(e),
+                    };
+                    sync_source_entry(source, dest, backup_dir, adopt, false, true, linker)
+                }
+                Err(_) if linker.copy_on_failure => match copy_skill(source, dest) {
+                    Ok(()) => SyncAction::Copied { backup: None },
+                    Err(e) => failed(e),
+                },
                 Err(e) => failed(e),
             };
         }
@@ -186,7 +226,7 @@ fn sync_source_entry(
         };
     }
 
-    let identical = match byte_identical(source, dest) {
+    let identical = match byte_identical(source, dest, linker.copy_on_failure) {
         Ok(equal) => equal,
         Err(e) => return failed(e),
     };
@@ -194,30 +234,27 @@ fn sync_source_entry(
         return SyncAction::Diverged;
     }
     if !dry_run && !locked {
-        let Some(parent) = backup_dir.parent() else {
-            return SyncAction::Failed {
-                error: "backup directory has no parent".to_string(),
-            };
-        };
-        if let Err(e) = fs::create_dir_all(parent) {
-            return failed(e);
-        }
-        let lock = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(skill_lock_path(backup_dir))
-        {
+        let _lock = match lock_skills(backup_dir) {
             Ok(lock) => lock,
             Err(e) => return failed(e),
         };
-        if let Err(e) = lock.lock() {
-            return failed(e);
-        }
         // A concurrent launch may have migrated this entry while we waited.
-        return sync_source_entry(source, dest, backup_dir, adopt, false, true);
+        return sync_source_entry(source, dest, backup_dir, adopt, false, true, linker);
     }
+    let staged = if !dry_run && identical && linker.copy_on_failure {
+        // Keep the existing copy until a link is ready to take its place.
+        let stage = match stage_skill(dest) {
+            Ok(stage) => stage,
+            Err(e) => return failed(e),
+        };
+        match (linker.link)(source, &stage.path().join("skill")) {
+            Ok(()) => Some(stage),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return failed(e),
+            Err(_) => return SyncAction::AlreadyCopied,
+        }
+    } else {
+        None
+    };
     let backup = match available_backup_path(backup_dir, dest.file_name().unwrap()) {
         Ok(path) => path,
         Err(e) => return failed(e),
@@ -239,29 +276,80 @@ fn sync_source_entry(
         }
         return failed(e);
     }
-    match create_link(source, dest) {
-        Ok(()) => {
-            if identical {
-                SyncAction::Migrated { backup }
-            } else {
-                SyncAction::Adopted { backup }
-            }
-        }
+    let linked = match staged {
+        Some(stage) => fs::rename(stage.path().join("skill"), dest),
+        None => (linker.link)(source, dest),
+    };
+    let error = match linked {
+        Ok(()) if identical => return SyncAction::Migrated { backup },
+        Ok(()) => return SyncAction::Adopted { backup },
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
                 && matches!(link_is_correct(source, dest), Ok(true)) =>
         {
-            SyncAction::AlreadyLinked
+            return SyncAction::AlreadyLinked;
         }
-        Err(e) => match fs::rename(&backup, dest) {
-            Ok(()) => {
-                let _ = fs::remove_dir(backup_dir);
-                failed(e)
+        Err(e)
+            if linker.copy_on_failure && e.kind() != io::ErrorKind::AlreadyExists && !identical =>
+        {
+            match copy_skill(source, dest) {
+                Ok(()) => {
+                    return SyncAction::Copied {
+                        backup: Some(backup),
+                    };
+                }
+                Err(e) => e,
             }
-            Err(rollback) => SyncAction::Failed {
-                error: format!("{e}; restoring backup failed: {rollback}"),
-            },
+        }
+        Err(e) => e,
+    };
+    match fs::rename(&backup, dest) {
+        Ok(()) => {
+            let _ = fs::remove_dir(backup_dir);
+            failed(error)
+        }
+        Err(rollback) => SyncAction::Failed {
+            error: format!("{error}; restoring backup failed: {rollback}"),
         },
+    }
+}
+
+fn lock_skills(backup_dir: &Path) -> io::Result<fs::File> {
+    let parent = backup_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup directory has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(skill_lock_path(backup_dir))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn stage_skill(dest: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".sync-")
+        .tempdir_in(dest.parent().unwrap())
+}
+
+fn copy_skill(source: &Path, dest: &Path) -> io::Result<()> {
+    let stage = stage_skill(dest)?;
+    let copy = stage.path().join("skill");
+    if fs::metadata(source)?.is_dir() {
+        copy_dir_all_filtered(source, &copy, &[]).map_err(io::Error::other)?;
+    } else {
+        fs::copy(source, &copy)?;
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(&copy, dest),
+        Err(e) => Err(e),
     }
 }
 
@@ -330,13 +418,18 @@ fn available_backup_path(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
     unreachable!()
 }
 
-fn byte_identical(a: &Path, b: &Path) -> io::Result<bool> {
-    let left = fs::symlink_metadata(a)?.file_type();
+fn byte_identical(a: &Path, b: &Path, compare_copies: bool) -> io::Result<bool> {
+    let mut left = fs::symlink_metadata(a)?.file_type();
     let right = fs::symlink_metadata(b)?.file_type();
+    if compare_copies && left.is_symlink() && !right.is_symlink() {
+        left = fs::metadata(a)?.file_type();
+    }
     if left.is_symlink() || right.is_symlink() {
         return Ok(left.is_symlink()
             && right.is_symlink()
-            && fs::read_link(a)? == fs::read_link(b)?);
+            && (fs::read_link(a)? == fs::read_link(b)?
+                || (compare_copies
+                    && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b))));
     }
     if left.is_file() || right.is_file() {
         return Ok(left.is_file() && right.is_file() && fs::read(a)? == fs::read(b)?);
@@ -361,7 +454,7 @@ fn byte_identical(a: &Path, b: &Path) -> io::Result<bool> {
         let Some(right_path) = right_entries.get(name) else {
             return Ok(false);
         };
-        if !byte_identical(left_path, right_path)? {
+        if !byte_identical(left_path, right_path, compare_copies)? {
             return Ok(false);
         }
     }
@@ -401,6 +494,15 @@ fn create_link(source: &Path, dest: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(source, dest)
 }
 
+#[cfg(windows)]
+fn create_link(source: &Path, dest: &Path) -> io::Result<()> {
+    if fs::metadata(source).is_ok_and(|meta| meta.is_dir()) {
+        std::os::windows::fs::symlink_dir(source, dest)
+    } else {
+        std::os::windows::fs::symlink_file(source, dest)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +532,86 @@ mod tests {
             .find(|entry| entry.name == name)
             .unwrap()
             .action
+    }
+
+    #[test]
+    fn sync_falls_back_to_copies_without_moving_identical_entries() {
+        let tmp = TempDir::new().unwrap();
+        let (source, profile, backup) = paths(&tmp);
+        fs::create_dir_all(source.join("folder/nested")).unwrap();
+        fs::write(source.join("folder/nested/SKILL.md"), b"nested skill").unwrap();
+        fs::write(source.join("file"), [0, 1, 255]).unwrap();
+        let source_hash = hash_tree(&source);
+        let linker = SkillLinker {
+            link: &|_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            copy_on_failure: true,
+        };
+
+        let first = sync_skills_with(&source, &profile, &backup, &options(), &linker).unwrap();
+
+        for name in ["folder", "file"] {
+            assert_eq!(action(&first, name), &SyncAction::Copied { backup: None });
+            assert_eq!(
+                hash_tree(&profile.join(name)),
+                hash_tree(&source.join(name))
+            );
+        }
+        let file = profile.join("file");
+        let marker = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(marker)
+            .unwrap();
+
+        let second = sync_skills_with(&source, &profile, &backup, &options(), &linker).unwrap();
+
+        for name in ["folder", "file"] {
+            assert_eq!(action(&second, name), &SyncAction::AlreadyCopied);
+            assert_eq!(
+                hash_tree(&profile.join(name)),
+                hash_tree(&source.join(name))
+            );
+        }
+        assert!(!backup.exists());
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), marker);
+        assert_eq!(hash_tree(&source), source_hash);
+
+        fs::write(&file, "profile edit").unwrap();
+        let third = sync_skills_with(&source, &profile, &backup, &options(), &linker).unwrap();
+        assert_eq!(action(&third, "file"), &SyncAction::Diverged);
+        assert_eq!(fs::read(&file).unwrap(), b"profile edit");
+        assert!(!backup.exists());
+        assert_eq!(hash_tree(&source), source_hash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_falls_back_to_copies_of_symlinked_source_skills() {
+        let tmp = TempDir::new().unwrap();
+        let (source, profile, backup) = paths(&tmp);
+        let repository = tmp.path().join("repository");
+        fs::create_dir_all(&repository).unwrap();
+        fs::write(repository.join("SKILL.md"), "shared").unwrap();
+        fs::create_dir(&source).unwrap();
+        create_link(&repository, &source.join("skill")).unwrap();
+        let linker = SkillLinker {
+            link: &|_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            copy_on_failure: true,
+        };
+
+        let first = sync_skills_with(&source, &profile, &backup, &options(), &linker).unwrap();
+        assert_eq!(
+            action(&first, "skill"),
+            &SyncAction::Copied { backup: None }
+        );
+        assert_eq!(hash_tree(&profile.join("skill")), hash_tree(&repository));
+
+        let second = sync_skills_with(&source, &profile, &backup, &options(), &linker).unwrap();
+        assert_eq!(action(&second, "skill"), &SyncAction::AlreadyCopied);
+        assert!(!backup.exists());
+        assert!(source.join("skill").is_symlink());
     }
 
     fn hash_tree(path: &Path) -> u64 {
@@ -776,14 +958,5 @@ mod tests {
             source.join("skill")
         );
         assert_eq!(fs::read_dir(&backup).unwrap().count(), 1);
-    }
-}
-
-#[cfg(windows)]
-fn create_link(source: &Path, dest: &Path) -> io::Result<()> {
-    if fs::metadata(source).is_ok_and(|meta| meta.is_dir()) {
-        std::os::windows::fs::symlink_dir(source, dest)
-    } else {
-        std::os::windows::fs::symlink_file(source, dest)
     }
 }

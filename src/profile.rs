@@ -400,7 +400,16 @@ impl ProfileManager {
                     })
                     .map(|entry| entry.name.as_str())
                     .collect();
-                if let Some(summary) = launch_sync_summary(&changed) {
+                if let Some(summary) = skill_change_summary("synced", &changed) {
+                    eprintln!("{summary}");
+                }
+                let copied: Vec<&str> = report
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.action, SyncAction::Copied { .. }))
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                if let Some(summary) = skill_change_summary("copied", &copied) {
                     eprintln!("{summary}");
                 }
                 if report.has_failures() {
@@ -751,7 +760,7 @@ fn safe_shell_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn launch_sync_summary(changed: &[&str]) -> Option<String> {
+fn skill_change_summary(verb: &str, changed: &[&str]) -> Option<String> {
     if changed.is_empty() {
         return None;
     }
@@ -761,7 +770,7 @@ fn launch_sync_summary(changed: &[&str]) -> Option<String> {
         "skills"
     };
     Some(format!(
-        "cswitch: synced {} {noun} ({})",
+        "cswitch: {verb} {} {noun} ({})",
         changed.len(),
         changed.join(", ")
     ))
@@ -951,7 +960,7 @@ const IDENTITY_KEYS: &[&str] = &[
 ///
 /// `fs::copy` carries the source permission bits across, so `.credentials.json`
 /// keeps its `0600` mode rather than landing world-readable.
-fn copy_dir_all_filtered(src: &Path, dst: &Path, skip_top_level: &[&str]) -> Result<()> {
+pub(crate) fn copy_dir_all_filtered(src: &Path, dst: &Path, skip_top_level: &[&str]) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -2371,13 +2380,13 @@ mod tests {
     #[test]
     fn launch_summary_uses_singular_for_one_skill_and_plural_for_more() {
         // A fixed "skills" suffix produces the visible "1 skills" error.
-        assert_eq!(launch_sync_summary(&[]), None);
+        assert_eq!(skill_change_summary("synced", &[]), None);
         assert_eq!(
-            launch_sync_summary(&["x"]),
+            skill_change_summary("synced", &["x"]),
             Some("cswitch: synced 1 skill (x)".to_string())
         );
         assert_eq!(
-            launch_sync_summary(&["x", "y"]),
+            skill_change_summary("synced", &["x", "y"]),
             Some("cswitch: synced 2 skills (x, y)".to_string())
         );
     }

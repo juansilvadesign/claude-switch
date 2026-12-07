@@ -282,7 +282,7 @@ fn sync_header(name: &str, dry_run: bool) -> String {
 }
 
 fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Path) -> String {
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 11];
     let mut rows = Vec::<(&str, &str, Option<String>)>::new();
     for entry in &report.entries {
         let skill = &entry.name;
@@ -290,6 +290,17 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             SyncAction::Linked => (0, if dry_run { "would link" } else { "linked" }, None),
             SyncAction::AlreadyLinked => {
                 counts[1] += 1;
+                continue;
+            }
+            SyncAction::Copied { backup } => (
+                9,
+                "copied",
+                backup
+                    .as_ref()
+                    .map(|path| format!("backup: {}", pretty_path(path, home))),
+            ),
+            SyncAction::AlreadyCopied => {
+                counts[10] += 1;
                 continue;
             }
             SyncAction::Migrated { backup } => (
@@ -345,7 +356,7 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             None => format!("  {label:<label_width$}  {skill}"),
         });
     }
-    lines.push(format!(
+    let mut summary = format!(
         "  counts: linked {}, already linked {}, migrated {}, adopted {}, diverged {}, foreign link {}, removed {}, profile-only {}, failed {}",
         counts[0],
         counts[1],
@@ -356,7 +367,14 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
         counts[6],
         counts[7],
         counts[8]
-    ));
+    );
+    if counts[9] > 0 || counts[10] > 0 {
+        summary.push_str(&format!(
+            ", copied {}, already copied {}",
+            counts[9], counts[10]
+        ));
+    }
+    lines.push(summary);
     lines.join("\n") + "\n"
 }
 
@@ -634,6 +652,29 @@ mod tests {
         };
         let short_output = format_sync_report("work", &short, false, tmp.path());
         assert_eq!(short_output.lines().nth(1), Some("  linked  z"));
+    }
+
+    #[test]
+    fn sync_output_reports_copies_separately_from_links() {
+        let tmp = TempDir::new().unwrap();
+        let report = SyncReport {
+            entries: vec![
+                SyncEntry {
+                    name: "new".into(),
+                    action: SyncAction::Copied { backup: None },
+                },
+                SyncEntry {
+                    name: "existing".into(),
+                    action: SyncAction::AlreadyCopied,
+                },
+            ],
+        };
+
+        let output = format_sync_report("work", &report, false, tmp.path());
+
+        assert_eq!(output.lines().nth(1), Some("  copied  new"));
+        assert!(output.contains("counts: linked 0,"));
+        assert!(output.contains(", copied 1, already copied 1"));
     }
 
     #[test]
