@@ -3637,7 +3637,13 @@ mod tests {
             pending_login_message("g", &outcome, None),
             "Antigravity login completed for profile 'g' (email unavailable)."
         );
-        let tmp = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let nested = root
+            .path()
+            .join("simulated-macos-temporary-directory-with-a-long-prefix")
+            .join("deeply-nested-test-home");
+        fs::create_dir_all(&nested).unwrap();
+        let tmp = TempDir::new_in(nested).unwrap();
         let mut app = make_app(&tmp, &[("g", None)]);
         let mut registry = app.manager.load_registry().unwrap();
         registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
@@ -3647,7 +3653,11 @@ mod tests {
         )
         .unwrap();
         app.refresh().unwrap();
-        let display = render_text(&mut app);
+        let home = app.manager.profile_dir("g").join("home");
+        let home_len = home.display().to_string().chars().count();
+        assert!(home_len >= 90);
+        let width = u16::try_from(home_len * 2 + 40).unwrap();
+        let display = render_text_at(&mut app, width, 40);
         assert!(display.contains("Email        —"), "{display}");
         assert!(display.contains("Home         "), "{display}");
         assert!(
