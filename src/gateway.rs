@@ -211,9 +211,9 @@ pub fn parse_gateway_input(input: &str) -> Result<GatewayInput> {
         let mut dropped = Vec::new();
         for (name, value) in settings {
             let named_credential = credential_name(name);
-            if !valid_env_name(name)
-                && !(named_credential && valid_env_name(&name.replace(['-', '.'], "_")))
-            {
+            let supported_name = valid_env_name(name)
+                || (named_credential && valid_env_name(&name.replace(['-', '.'], "_")));
+            if !supported_name {
                 bail!("Invalid gateway setting name.");
             }
             if named_credential {
