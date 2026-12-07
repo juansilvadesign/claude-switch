@@ -738,7 +738,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -895,7 +895,7 @@ impl App {
                 if let Some(profile) = self.selected_profile() {
                     let name = profile.name.clone();
                     let check = key::validate_key_input(&self.key_buffer)
-                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false));
+                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false, false));
                     self.mode = match check {
                         Ok(()) => Mode::GatewayEntry,
                         Err(error) => {
@@ -996,6 +996,7 @@ impl App {
             &name,
             &input,
             &self.executable,
+            false,
             false,
             &gateway,
             save_defaults,
@@ -1131,7 +1132,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -1214,7 +1215,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -2643,6 +2644,35 @@ mod tests {
     }
 
     #[test]
+    fn t4_foreign_env_credentials_refuse_before_gateway_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("api", Some("user@example.com"))]);
+        let profile = app.manager.profile_dir("api");
+        fs::create_dir_all(&profile).unwrap();
+        let path = profile.join("settings.json");
+        let settings =
+            br#"{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY","OTHER":"keep"}}"#;
+        fs::write(&path, settings).unwrap();
+        app.handle_normal_key(KeyCode::Char('p'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::KeyEntry);
+        for ch in "TESTKEY".chars() {
+            app.handle_key_entry(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+
+        app.handle_key_entry(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+
+        assert!(matches!(&app.mode, Mode::Message(message, true)
+            if message.contains("ANTHROPIC_AUTH_TOKEN") && !message.contains("CANARY")));
+        assert!(app.key_buffer.is_empty());
+        assert!(!key::key_path(&app.manager.base_dir, "api").exists());
+        assert!(!key::manifest_path(&app.manager.base_dir, "api").exists());
+        assert_eq!(fs::read(&path).unwrap(), settings);
+    }
+
+    #[test]
     fn g13_gateway_modes_hide_pasted_token_and_abort_clears_both_buffers() {
         // Known-bad: a pasted JSON token reaches a TUI frame or survives cancellation.
         let tmp = TempDir::new().unwrap();
@@ -2656,6 +2686,7 @@ mod tests {
             "api",
             "TESTKEY",
             &executable,
+            false,
             false,
             &parsed,
             true,
