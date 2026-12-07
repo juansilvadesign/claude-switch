@@ -321,7 +321,47 @@ pub struct SetOutcome {
     pub gateway_lines: Vec<String>,
 }
 
-pub fn precheck_set_key(manager: &ProfileManager, name: &str, replace_helper: bool) -> Result<()> {
+fn env_entry_contains_credentials(name: &str, value: &Value) -> bool {
+    gateway::credential_name(name) || value.as_str().and_then(gateway::credential_value).is_some()
+}
+
+fn check_foreign_env_credentials(
+    settings: &Map<String, Value>,
+    owned: &BTreeSet<String>,
+    replace: bool,
+) -> Result<Vec<String>> {
+    let Some(env) = settings.get("env") else {
+        return Ok(Vec::new());
+    };
+    let env = env
+        .as_object()
+        .context("settings.json env is not an object.")?;
+    let names: Vec<_> = env
+        .iter()
+        .filter(|(name, value)| {
+            !owned.contains(*name) && env_entry_contains_credentials(name, value)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !replace && !names.is_empty() {
+        let display = names
+            .iter()
+            .map(|name| name.escape_default().to_string())
+            .collect::<Vec<_>>();
+        bail!(
+            "settings.json has foreign env credentials: {}. Remove these entries or use --replace-env-credentials.",
+            display.join(", ")
+        );
+    }
+    Ok(names)
+}
+
+pub fn precheck_set_key(
+    manager: &ProfileManager,
+    name: &str,
+    replace_helper: bool,
+    replace_env_credentials: bool,
+) -> Result<()> {
     if !valid_profile_name(name) {
         bail!("Invalid profile name.");
     }
@@ -330,14 +370,12 @@ pub fn precheck_set_key(manager: &ProfileManager, name: &str, replace_helper: bo
     }
     let settings = manager.profile_dir(name).join("settings.json");
     let state = read_settings(&settings)?;
-    let _ = read_manifest(&manager.base_dir, name)?;
+    let owned = read_manifest(&manager.base_dir, name)?.unwrap_or_default();
     let object = state
         .json
         .as_object()
         .expect("read_settings returns an object");
-    if object.get("env").is_some_and(|value| !value.is_object()) {
-        bail!("settings.json env is not an object.");
-    }
+    check_foreign_env_credentials(object, &owned, replace_env_credentials)?;
     if object.contains_key("apiKeyHelper")
         && object
             .get("apiKeyHelper")
@@ -367,6 +405,7 @@ pub fn set_key(
         input,
         executable,
         replace_helper,
+        false,
         &GatewayInput::Keep,
         false,
         now,
@@ -380,12 +419,13 @@ pub fn set_key_with_gateway(
     input: &str,
     executable: &Path,
     replace_helper: bool,
+    replace_env_credentials: bool,
     gateway_input: &GatewayInput,
     save_defaults: bool,
     now: DateTime<Utc>,
 ) -> Result<SetOutcome> {
     let key = validate_key_input(input)?;
-    precheck_set_key(manager, name, replace_helper)?;
+    precheck_set_key(manager, name, replace_helper, replace_env_credentials)?;
     let executable = crate::exe::path_visible(executable);
     let helper = format!(
         "{} key print {name}",
@@ -429,6 +469,7 @@ pub fn set_key_with_gateway(
     let edit = Edit::Set {
         helper: &helper,
         replace: replace_helper,
+        replace_env_credentials,
         gateway: gateway_edit,
         owned: &old_names,
     };
@@ -702,6 +743,7 @@ enum Edit<'a> {
     Set {
         helper: &'a str,
         replace: bool,
+        replace_env_credentials: bool,
         gateway: GatewayEdit<'a>,
         owned: &'a BTreeSet<String>,
     },
@@ -738,6 +780,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
         Edit::Set {
             helper,
             replace,
+            replace_env_credentials,
             gateway,
             owned,
         } => {
@@ -745,6 +788,13 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                 bail!(
                     "settings.json has a foreign apiKeyHelper; use --replace-helper to replace it."
                 );
+            }
+            let foreign_credentials =
+                check_foreign_env_credentials(object, owned, replace_env_credentials)?;
+            if let Some(env) = object.get_mut("env").and_then(Value::as_object_mut) {
+                for name in foreign_credentials {
+                    env.remove(&name);
+                }
             }
             // Every key set makes one settings edit and backup, including a piped key rotation.
             let mut changed = true;
@@ -801,9 +851,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                     .as_object_mut()
                     .ok_or_else(|| anyhow::anyhow!("settings.json env is not an object."))?;
                 env.retain(|name, value| {
-                    !owned.contains(name)
-                        || !(gateway::credential_name(name)
-                            || value.as_str().and_then(gateway::credential_value).is_some())
+                    !owned.contains(name) || !env_entry_contains_credentials(name, value)
                 });
                 if env.is_empty() {
                     object.remove("env");
@@ -915,7 +963,8 @@ fn edit_settings<F: FnMut(usize)>(
                 return Ok(false);
             }
             if let Some(original) = &state.bytes {
-                backup_settings(base_dir, name, original, now)?;
+                let redacted = redact_env_credentials(&state.json)?;
+                backup_settings(base_dir, name, redacted.as_deref().unwrap_or(original), now)?;
             }
             // The backup itself takes time: compare again immediately before rename.
             if stamp(path)? != state.stamp {
@@ -934,6 +983,25 @@ fn edit_settings<F: FnMut(usize)>(
         }
     }
     bail!("settings.json is changing under us; close Claude sessions of '{name}' and retry")
+}
+
+fn redact_env_credentials(settings: &Value) -> Result<Option<Vec<u8>>> {
+    let has_credentials = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .is_some_and(|env| {
+            env.iter()
+                .any(|(name, value)| env_entry_contains_credentials(name, value))
+        });
+    if !has_credentials {
+        return Ok(None);
+    }
+    let mut redacted = settings.clone();
+    redacted["env"]
+        .as_object_mut()
+        .expect("checked env object")
+        .retain(|name, value| !env_entry_contains_credentials(name, value));
+    Ok(Some(serde_json::to_vec_pretty(&redacted)?))
 }
 
 fn backup_settings(base_dir: &Path, name: &str, original: &[u8], now: DateTime<Utc>) -> Result<()> {
@@ -1206,6 +1274,7 @@ mod tests {
         Edit::Set {
             helper,
             replace,
+            replace_env_credentials: false,
             gateway: GatewayEdit::Keep,
             owned: &EMPTY_NAMES,
         }
@@ -1809,6 +1878,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &input,
             true,
             now(),
@@ -1877,6 +1947,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &first,
             false,
             now(),
@@ -1896,6 +1967,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &second,
             false,
@@ -1931,6 +2003,7 @@ mod tests {
             "TESTKEY",
             &executable,
             true,
+            false,
             &GatewayInput::Keep,
             false,
             now(),
@@ -1943,6 +2016,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &GatewayInput::Keep,
             false,
@@ -1991,6 +2065,7 @@ mod tests {
             "n",
             "TESTKEY",
             &executable,
+            false,
             false,
             &gateway,
             false,
@@ -2070,6 +2145,75 @@ mod tests {
     }
 
     #[test]
+    fn key_set_refuses_foreign_env_credentials_until_explicit_replacement() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let previous = serde_json::to_vec(&json!({"theme":"dark","env":{
+            "ANTHROPIC_BASE_URL":"https://old.example.com",
+            "ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY",
+            "HTTPS_PROXY":"https://FOREIGN-CANARY@proxy.example.com",
+            "API_TIMEOUT_MS":"1000",
+        }}))
+        .unwrap();
+        fs::write(&path, &previous).unwrap();
+        let gateway = parse_gateway_input("https://new.example.com").unwrap();
+        let set = |replace| {
+            set_key_with_gateway(
+                &manager,
+                "n",
+                "NEW-KEY-CANARY",
+                &executable,
+                false,
+                replace,
+                &gateway,
+                false,
+                now(),
+            )
+        };
+
+        let error = set(false)
+            .err()
+            .expect("foreign credentials must block key set")
+            .to_string();
+        assert!(error.contains("ANTHROPIC_AUTH_TOKEN"));
+        assert!(error.contains("HTTPS_PROXY"));
+        assert!(error.contains("--replace-env-credentials"));
+        assert!(!error.contains("CANARY"));
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert!(!has_key(&manager, "n"));
+        assert!(!manager.base_dir.join("backups/settings/n").exists());
+
+        set(true).unwrap();
+
+        let settings = fs::read_to_string(&path).unwrap();
+        let json: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            json["env"],
+            json!({
+                "ANTHROPIC_BASE_URL":"https://new.example.com", "API_TIMEOUT_MS":"1000"
+            })
+        );
+        assert!(!settings.contains("CANARY"));
+        assert_eq!(
+            fs::read_to_string(key_path(&manager.base_dir, "n")).unwrap(),
+            "NEW-KEY-CANARY\n"
+        );
+        let backups = fs::read_dir(manager.base_dir.join("backups/settings/n"))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(backups.len(), 1);
+        let backup = fs::read_to_string(backups[0].path()).unwrap();
+        assert!(!backup.contains("CANARY"));
+        let backup: Value = serde_json::from_str(&backup).unwrap();
+        assert_eq!(backup["theme"], "dark");
+        assert_eq!(
+            backup["env"]["ANTHROPIC_BASE_URL"],
+            "https://old.example.com"
+        );
+    }
+
+    #[test]
     fn expanded_gateway_filter_retires_a_legacy_owned_name_on_key_edit() {
         let (_tmp, manager, executable) = manager_with_profile();
         let path = manager.profile_dir("n").join("settings.json");
@@ -2116,6 +2260,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &gateway,
             false,
             now(),
@@ -2138,6 +2283,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &json,
             true,
             now(),
@@ -2149,6 +2295,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &url,
             false,
@@ -2162,6 +2309,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &unknown,
             false,
@@ -2190,6 +2338,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &input,
             false,
             now(),
@@ -2204,6 +2353,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &input,
             false,
@@ -2305,7 +2455,7 @@ mod tests {
         let (_tmp, manager, executable) = codex_manager_with_profile();
         let settings = manager.profile_dir("n").join("settings.json");
         assert!(
-            precheck_set_key(&manager, "n", false)
+            precheck_set_key(&manager, "n", false, false)
                 .unwrap_err()
                 .to_string()
                 .contains("Claude-only")

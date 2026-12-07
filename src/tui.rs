@@ -658,7 +658,7 @@ impl App {
                 if let Some(profile) = self.selected_profile() {
                     let name = profile.name.clone();
                     let check = key::validate_key_input(&self.key_buffer)
-                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false));
+                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false, false));
                     self.mode = match check {
                         Ok(()) => Mode::GatewayEntry,
                         Err(error) => {
@@ -759,6 +759,7 @@ impl App {
             &name,
             &input,
             &self.executable,
+            false,
             false,
             &gateway,
             save_defaults,
@@ -2375,6 +2376,7 @@ mod tests {
             "api",
             "TESTKEY",
             &executable,
+            false,
             false,
             &parsed,
             true,

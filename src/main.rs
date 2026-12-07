@@ -208,6 +208,9 @@ enum KeyAction {
         name: String,
         #[arg(long)]
         replace_helper: bool,
+        /// Remove credential entries already present in the profile's env
+        #[arg(long)]
+        replace_env_credentials: bool,
     },
     /// Remove the saved key and cswitch-managed helper
     Clear { name: String },
@@ -343,11 +346,12 @@ fn main() -> Result<()> {
             KeyAction::Set {
                 name,
                 replace_helper,
+                replace_env_credentials,
             } => {
                 let terminal = io::stdin().is_terminal();
                 let input = key::read_key_input()?;
                 key::validate_key_input(&input)?;
-                key::precheck_set_key(&manager, &name, replace_helper)?;
+                key::precheck_set_key(&manager, &name, replace_helper, replace_env_credentials)?;
                 let gateway_input = if terminal {
                     key::read_gateway_input(&key::gateway_display(&manager, &name))?
                 } else {
@@ -361,6 +365,7 @@ fn main() -> Result<()> {
                     &input,
                     &executable,
                     replace_helper,
+                    replace_env_credentials,
                     &gateway_input,
                     save_defaults,
                     Utc::now(),
@@ -994,6 +999,17 @@ mod tests {
                 }
             })
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "key", "set", "n", "--replace-env-credentials"])
+                .unwrap()
+                .command,
+            Some(Commands::Key {
+                action: KeyAction::Set {
+                    replace_env_credentials: true,
+                    ..
+                }
+            })
+        ));
         assert!(Cli::try_parse_from(["cswitch", "key", "set", "n", "synthetic-secret"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["cswitch", "gateway", "list"])
@@ -1041,6 +1057,7 @@ mod tests {
             "api",
             key_canary,
             &executable,
+            false,
             false,
             &input,
             true,

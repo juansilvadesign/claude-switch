@@ -79,7 +79,7 @@ cswitch
 | `cswitch login <name> --console` | Create a profile through Anthropic Console (API billing) |
 | `cswitch login <name> --tool codex` | Log in to Codex with a new ChatGPT session |
 | `cswitch add <name> --tool codex` | Same Codex login, without a Copy option |
-| `cswitch key set <name> [--replace-helper]` | Read a hidden key, then optionally configure an Anthropic-compatible gateway |
+| `cswitch key set <name> [--replace-helper] [--replace-env-credentials]` | Read a hidden key, then optionally configure an Anthropic-compatible gateway |
 | `cswitch key clear <name>` | Remove the saved key and its managed gateway settings |
 | `cswitch gateway list` | Show saved gateway URLs and setting names, without values |
 | `cswitch gateway forget <url>` | Forget defaults for a gateway without editing any profile |
@@ -107,7 +107,7 @@ On a terminal, `key set` then asks for a gateway base URL or the provider's sett
 
 `ANTHROPIC_AUTH_TOKEN` and other credential fields in pasted JSON are ignored and reported by name. The key comes only from the first prompt. The key is stored outside the profile at `~/.claude-switch/keys/<name>.key` (`0700` directory, `0600` file on Unix); it never enters `settings.json`. The profile's `settings.json` holds the `apiKeyHelper` command, base URL and safe gateway settings. Saved defaults live in the private `~/.claude-switch/gateways.json`; `cswitch gateway list` shows only URLs and setting names, and `cswitch gateway forget <url>` removes an entry without changing profiles.
 
-The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`.
+The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`. If the profile already has credentials in `settings.json` under `env`, remove them first or pass `--replace-env-credentials` to remove them as part of the same key setup. Settings backups omit recognized credential entries.
 
 The helper command uses POSIX shell quoting because Claude Code invokes it through a shell. On Windows, cswitch keeps the original path spelling (for example, `C:\Tools\cswitch.exe` with POSIX quoting). Windows helper execution is unverified.
 
