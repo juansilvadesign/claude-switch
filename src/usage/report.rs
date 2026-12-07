@@ -449,7 +449,7 @@ pub fn label(store: &Store, session: &str, project: &str) -> Result<String> {
     labels
         .sessions
         .insert(session.to_string(), project.to_string());
-    atomic::write(
+    atomic::write_private(
         &store.dir.join("labels.json"),
         &serde_json::to_vec_pretty(&labels)?,
     )?;

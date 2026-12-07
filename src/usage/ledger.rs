@@ -109,7 +109,7 @@ pub(super) fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    atomic::write(path, bytes)
+    atomic::write_private(path, bytes)
 }
 
 fn request_month(request: &Request) -> String {
@@ -127,6 +127,37 @@ fn save_jsonl<T: Serialize>(path: &Path, values: &[T]) -> Result<()> {
         bytes.push(b'\n');
     }
     write_if_changed(path, &bytes)
+}
+
+fn create_usage_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    restrict_permissions(path, 0o700)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() || meta.is_dir() => {
+            if meta.permissions().mode() & 0o7777 != mode {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 fn transcript_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -205,6 +236,7 @@ impl Store {
                 }
             }
             let requests_dir = self.dir.join("requests");
+            create_usage_directory(&requests_dir)?;
             for (month, rows) in months {
                 save_jsonl(&requests_dir.join(format!("{month}.jsonl")), &rows)?;
             }
@@ -212,15 +244,52 @@ impl Store {
         save_jsonl(&self.dir.join("sessions.jsonl"), &ledger.sessions)
     }
 
+    #[cfg(unix)]
+    fn restrict_existing_files(&self) -> io::Result<()> {
+        for name in [
+            ".lock",
+            "sessions.jsonl",
+            "summary.json",
+            "cursors.json",
+            "rates.json",
+            "labels.json",
+        ] {
+            restrict_permissions(&self.dir.join(name), 0o600)?;
+        }
+        let requests = self.dir.join("requests");
+        match fs::symlink_metadata(&requests) {
+            Ok(meta) if meta.is_dir() => {
+                restrict_permissions(&requests, 0o700)?;
+                for entry in fs::read_dir(requests)? {
+                    let entry = entry?;
+                    if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                        restrict_permissions(&entry.path(), 0o600)?;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_lock(&self) -> Result<Option<File>> {
-        fs::create_dir_all(&self.dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.dir.join(".lock"))?;
+        create_usage_directory(&self.dir)?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(self.dir.join(".lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => {
+                #[cfg(unix)]
+                self.restrict_existing_files()?;
+                Ok(Some(file))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(error) => Err(anyhow::anyhow!(error)),
         }
@@ -1042,6 +1111,53 @@ mod tests {
                 .iter()
                 .map(|row| &row.key)
                 .collect::<Vec<_>>(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_files_are_private_on_creation_and_after_migration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, store, projects) = setup();
+        fs::write(projects.join("source.jsonl"), row("m1", "r1", "s1")).unwrap();
+        store.ingest().unwrap();
+        super::super::report::label(&store, "s1", "workspace/project").unwrap();
+        let files = [
+            ".lock",
+            "sessions.jsonl",
+            "summary.json",
+            "cursors.json",
+            "rates.json",
+            "labels.json",
+            "requests/2030-01.jsonl",
+        ];
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let assert_modes = || {
+            assert_eq!(mode(&store.dir), 0o700);
+            assert_eq!(mode(&store.dir.join("requests")), 0o700);
+            for name in files {
+                assert_eq!(mode(&store.dir.join(name)), 0o600, "{name}");
+            }
+        };
+        assert_modes();
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            store.dir.join("requests"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        for name in files {
+            fs::set_permissions(store.dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let rates_before = fs::read(store.dir.join("rates.json")).unwrap();
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert_modes();
+        assert_eq!(
+            fs::read(store.dir.join("rates.json")).unwrap(),
+            rates_before
         );
     }
 
