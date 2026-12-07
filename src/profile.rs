@@ -3095,6 +3095,43 @@ esac
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn claude_login_prefers_status_email_over_config_email() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let fake = tmp.path().join("fake-claude");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+case "$2" in
+  login) printf '%s' '{"oauthAccount":{"emailAddress":"config@example.com"}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+  status) printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        ).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outcome = mgr
+            .login_profile_with_executable(
+                "work",
+                false,
+                None,
+                LoginMethod::ClaudeAi,
+                fake.as_os_str(),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.email.as_deref(), Some("status@example.com"));
+        assert_eq!(
+            mgr.get_profile("work").unwrap().email.as_deref(),
+            Some("status@example.com")
+        );
+    }
+
     #[test]
     fn login_profile_rejects_existing_nonempty_dir() {
         let tmp = TempDir::new().unwrap();
