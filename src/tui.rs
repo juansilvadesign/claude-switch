@@ -2363,6 +2363,35 @@ mod tests {
     }
 
     #[test]
+    fn t4_foreign_env_credentials_refuse_before_gateway_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("api", Some("user@example.com"))]);
+        let profile = app.manager.profile_dir("api");
+        fs::create_dir_all(&profile).unwrap();
+        let path = profile.join("settings.json");
+        let settings =
+            br#"{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY","OTHER":"keep"}}"#;
+        fs::write(&path, settings).unwrap();
+        app.handle_normal_key(KeyCode::Char('p'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::KeyEntry);
+        for ch in "TESTKEY".chars() {
+            app.handle_key_entry(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+
+        app.handle_key_entry(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+
+        assert!(matches!(&app.mode, Mode::Message(message, true)
+            if message.contains("ANTHROPIC_AUTH_TOKEN") && !message.contains("CANARY")));
+        assert!(app.key_buffer.is_empty());
+        assert!(!key::key_path(&app.manager.base_dir, "api").exists());
+        assert!(!key::manifest_path(&app.manager.base_dir, "api").exists());
+        assert_eq!(fs::read(&path).unwrap(), settings);
+    }
+
+    #[test]
     fn g13_gateway_modes_hide_pasted_token_and_abort_clears_both_buffers() {
         // Known-bad: a pasted JSON token reaches a TUI frame or survives cancellation.
         let tmp = TempDir::new().unwrap();

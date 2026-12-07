@@ -2145,6 +2145,27 @@ mod tests {
     }
 
     #[test]
+    fn precheck_foreign_env_credentials_refuse_before_gateway_entry() {
+        let (_tmp, manager, _) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let settings =
+            br#"{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY","OTHER":"keep"}}"#;
+        fs::write(&path, settings).unwrap();
+
+        let error = precheck_set_key(&manager, "n", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ANTHROPIC_AUTH_TOKEN"));
+        assert!(error.contains("--replace-env-credentials"));
+        assert!(!error.contains("CANARY"));
+        assert!(precheck_set_key(&manager, "n", false, true).is_ok());
+
+        assert_eq!(fs::read(&path).unwrap(), settings);
+        assert!(!key_path(&manager.base_dir, "n").exists());
+        assert!(!manifest_path(&manager.base_dir, "n").exists());
+    }
+
+    #[test]
     fn key_set_refuses_foreign_env_credentials_until_explicit_replacement() {
         let (_tmp, manager, executable) = manager_with_profile();
         let path = manager.profile_dir("n").join("settings.json");
