@@ -248,12 +248,15 @@ fn read_manifest(base_dir: &Path, name: &str) -> Result<Option<BTreeSet<String>>
         fs::read(path).map_err(|_| anyhow::anyhow!("Gateway manifest is unsafe or invalid."))?;
     let names: Vec<String> = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Gateway manifest is unsafe or invalid."))?;
-    if names
-        .iter()
-        .any(|name| !gateway::valid_env_name(name) || gateway::credential_name(name))
+    if names.iter().any(|name| !gateway::valid_env_name(name))
         || names.windows(2).any(|pair| pair[0] >= pair[1])
     {
         bail!("Gateway manifest is unsafe or invalid.");
+    }
+    for name in names.iter().filter(|name| gateway::credential_name(name)) {
+        eprintln!(
+            "cswitch: warning: legacy gateway setting {name} will be removed on the next key edit."
+        );
     }
     Ok(Some(names.into_iter().collect()))
 }
@@ -405,7 +408,11 @@ pub fn set_key_with_gateway(
         GatewayInput::Json { settings, .. } => settings.clone(),
     };
     let new_names: BTreeSet<String> = match gateway_input {
-        GatewayInput::Keep => old_names.clone(),
+        GatewayInput::Keep => old_names
+            .iter()
+            .filter(|name| !gateway::credential_name(name))
+            .cloned()
+            .collect(),
         _ => new_settings.keys().cloned().collect(),
     };
     let had_saved_defaults = match gateway_input {
@@ -433,7 +440,7 @@ pub fn set_key_with_gateway(
         write_manifest(&manager.base_dir, name, &union)?;
     }
     let edited = edit_settings(&settings, &manager.base_dir, name, edit, now, |_| {})?;
-    if !matches!(gateway_input, GatewayInput::Keep) {
+    if !matches!(gateway_input, GatewayInput::Keep) || new_names != old_names {
         if new_names.is_empty() {
             remove_manifest(&manager.base_dir, name)?;
         } else {
@@ -789,8 +796,18 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                     changed = true;
                     object.remove("env");
                 }
-            } else if object.get("env").is_some_and(|value| !value.is_object()) {
-                bail!("settings.json env is not an object.");
+            } else if let Some(env) = object.get_mut("env") {
+                let env = env
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("settings.json env is not an object."))?;
+                env.retain(|name, value| {
+                    !owned.contains(name)
+                        || !(gateway::credential_name(name)
+                            || value.as_str().and_then(gateway::credential_value).is_some())
+                });
+                if env.is_empty() {
+                    object.remove("env");
+                }
             }
             Ok(Merge {
                 json,
@@ -2050,6 +2067,40 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert!(manifest_path(&manager.base_dir, "n").exists());
         assert!(!has_key(&manager, "n"));
+    }
+
+    #[test]
+    fn expanded_gateway_filter_retires_a_legacy_owned_name_on_key_edit() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"env":{
+                "ANTHROPIC_BASE_URL":"https://gateway.example.com",
+                "OPENROUTER_APIKEY":"synthetic-canary"
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        write_manifest(
+            &manager.base_dir,
+            "n",
+            &BTreeSet::from(["ANTHROPIC_BASE_URL".into(), "OPENROUTER_APIKEY".into()]),
+        )
+        .unwrap();
+
+        set_key(&manager, "n", "SYNTHETICKEY", &executable, false, now()).unwrap();
+
+        assert_eq!(
+            read_manifest(&manager.base_dir, "n").unwrap().unwrap(),
+            BTreeSet::from(["ANTHROPIC_BASE_URL".into()]),
+        );
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(settings["env"].get("OPENROUTER_APIKEY").is_none());
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            "https://gateway.example.com"
+        );
     }
 
     #[test]

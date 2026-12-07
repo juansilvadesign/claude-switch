@@ -29,12 +29,86 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 pub fn credential_name(name: &str) -> bool {
-    name.split('_').any(|part| {
+    // This documented setting is a Boolean toggle, not an auth value.
+    if name.eq_ignore_ascii_case("CLAUDE_CODE_SKIP_BEDROCK_AUTH") {
+        return false;
+    }
+    const JOINED: &[&str] = &[
+        "APIKEY",
+        "AUTHTOKEN",
+        "ACCESSTOKEN",
+        "SECRETKEY",
+        "PRIVATEKEY",
+        "REFRESHTOKEN",
+        "SESSIONTOKEN",
+        "BEARERTOKEN",
+        "AUTHORIZATIONTOKEN",
+        "CLIENTSECRET",
+        "APITOKEN",
+    ];
+    let credential_word = |word: &str| {
         matches!(
-            part.to_ascii_uppercase().as_str(),
-            "TOKEN" | "KEY" | "SECRET" | "PASSWORD" | "CREDENTIAL" | "CREDENTIALS" | "HEADERS"
+            word.to_ascii_uppercase().as_str(),
+            "TOKEN"
+                | "KEY"
+                | "SECRET"
+                | "PASSWORD"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "HEADERS"
+                | "AUTH"
+                | "AUTHORIZATION"
+                | "BEARER"
+                | "PASSWD"
+                | "PASSPHRASE"
+                | "COOKIE"
         )
+    };
+    name.split(['_', '-', '.']).any(|part| {
+        let upper = part.to_ascii_uppercase();
+        if JOINED.iter().any(|joined| upper.contains(joined)) {
+            return true;
+        }
+        let bytes = part.as_bytes();
+        let mut start = 0;
+        for index in 1..bytes.len() {
+            if bytes[index].is_ascii_uppercase()
+                && (bytes[index - 1].is_ascii_lowercase()
+                    || bytes[index - 1].is_ascii_digit()
+                    || (bytes[index - 1].is_ascii_uppercase()
+                        && bytes.get(index + 1).is_some_and(u8::is_ascii_lowercase)))
+            {
+                if credential_word(&part[start..index]) {
+                    return true;
+                }
+                start = index;
+            }
+        }
+        credential_word(&part[start..])
     })
+}
+
+pub(crate) fn credential_value(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value.starts_with("sk-") {
+        return Some("key-like value");
+    }
+    let (scheme, remainder) = value.split_once("://")?;
+    if scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        && remainder
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    {
+        return Some("URL with user information");
+    }
+    None
 }
 
 pub fn normalize_base_url(input: &str) -> Result<String> {
@@ -136,14 +210,24 @@ pub fn parse_gateway_input(input: &str) -> Result<GatewayInput> {
         let mut kept = BTreeMap::new();
         let mut dropped = Vec::new();
         for (name, value) in settings {
-            if !valid_env_name(name) {
+            let named_credential = credential_name(name);
+            if !valid_env_name(name)
+                && !(named_credential && valid_env_name(&name.replace(['-', '.'], "_")))
+            {
                 bail!("Invalid gateway setting name.");
+            }
+            if named_credential {
+                dropped.push(name.clone());
+                continue;
             }
             let Some(value) = value.as_str() else {
                 bail!("Gateway setting {name} must be a string.");
             };
-            if credential_name(name) {
-                dropped.push(name.clone());
+            if let Some(reason) = credential_value(value) {
+                if name == "ANTHROPIC_BASE_URL" {
+                    bail!("Gateway JSON needs a credential-free ANTHROPIC_BASE_URL ({reason}).");
+                }
+                dropped.push(format!("{name} ({reason})"));
             } else {
                 kept.insert(name.clone(), value.to_string());
             }
@@ -187,17 +271,28 @@ pub fn read_defaults(base_dir: &Path) -> Result<Defaults> {
     let gateways = value
         .get("gateways")
         .ok_or_else(|| anyhow::anyhow!("{STORE_ERROR}"))?;
-    let defaults: Defaults =
+    let mut defaults: Defaults =
         serde_json::from_value(gateways.clone()).map_err(|_| anyhow::anyhow!("{STORE_ERROR}"))?;
-    for (url, settings) in &defaults {
+    for (url, settings) in &mut defaults {
         if normalize_base_url(url).ok().as_deref() != Some(url)
             || settings.get("ANTHROPIC_BASE_URL") != Some(url)
-            || settings
-                .keys()
-                .any(|name| !valid_env_name(name) || credential_name(name))
+            || settings.keys().any(|name| !valid_env_name(name))
         {
             bail!("{STORE_ERROR}");
         }
+    }
+    for settings in defaults.values_mut() {
+        settings.retain(|name, value| {
+            let reason = if credential_name(name) {
+                Some("credential setting name")
+            } else {
+                credential_value(value)
+            };
+            if let Some(reason) = reason {
+                eprintln!("cswitch: warning: ignored {name} in saved gateway defaults ({reason}).");
+            }
+            reason.is_none()
+        });
     }
     Ok(defaults)
 }
@@ -326,6 +421,77 @@ mod tests {
                 .unwrap()
                 .contains("TOKEN-CANARY")
         );
+    }
+
+    #[test]
+    fn expanded_gateway_filter_recognizes_credential_names() {
+        for name in [
+            "apiKey",
+            "authToken",
+            "OPENROUTER_APIKEY",
+            "X_AUTH",
+            "AUTHORIZATION",
+            "BEARER_TOKEN",
+            "DB_PASSWD",
+            "PASSPHRASE",
+            "SESSION_COOKIE",
+            "client.secret",
+            "provider-authToken",
+            "MYACCESSTOKEN",
+            "X_PRIVATEKEY_PATH",
+        ] {
+            assert!(credential_name(name), "{name}");
+        }
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "API_TIMEOUT_MS",
+            "AUTHOR_NAME",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+            "maxOutputTokens",
+        ] {
+            assert!(!credential_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn expanded_gateway_filter_drops_credential_values_without_printing_them() {
+        let input = r#"{"ANTHROPIC_BASE_URL":"https://gateway.example.com","HTTPS_PROXY":"https://synthetic-user:synthetic-pass@proxy.example.com","HTTP_PROXY":"http://synthetic-user@proxy.example.com","VENDOR_SETTING":"sk-synthetic-canary","ANTHROPIC_MODEL":"vendor/model"}"#;
+        let GatewayInput::Json {
+            settings, dropped, ..
+        } = parse_gateway_input(input).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(
+            dropped,
+            [
+                "HTTPS_PROXY (URL with user information)",
+                "HTTP_PROXY (URL with user information)",
+                "VENDOR_SETTING (key-like value)"
+            ]
+        );
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings["ANTHROPIC_MODEL"], "vendor/model");
+        assert!(!format!("{settings:?}{dropped:?}").contains("synthetic"));
+    }
+
+    #[test]
+    fn expanded_gateway_filter_migrates_old_defaults_on_write() {
+        let tmp = TempDir::new().unwrap();
+        let url = "https://gateway.example.com";
+        let path = tmp.path().join("gateways.json");
+        let original = json!({"version": 1, "gateways": { (url): {
+            "ANTHROPIC_BASE_URL":url, "ANTHROPIC_MODEL":"vendor/model",
+            "OPENROUTER_APIKEY":"synthetic-canary", "HTTPS_PROXY":"https://synthetic-user@proxy.example.com"
+        }}}).to_string();
+        fs::write(&path, &original).unwrap();
+
+        let defaults = read_defaults(tmp.path()).unwrap();
+        assert_eq!(defaults[url].len(), 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        write_defaults(tmp.path(), &defaults).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("synthetic"));
     }
 
     #[test]
