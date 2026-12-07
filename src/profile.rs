@@ -1015,11 +1015,11 @@ fn sanitize_claude_json(path: &Path) -> Result<()> {
 fn extract_platform_credentials() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        return extract_macos_keychain();
+        extract_macos_keychain()
     }
     #[cfg(target_os = "windows")]
     {
-        return extract_windows_credentials();
+        extract_windows_credentials()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
