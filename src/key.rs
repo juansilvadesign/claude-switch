@@ -616,6 +616,7 @@ pub fn managed_helper_name(command: &str) -> Option<String> {
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
     mode: u32,
 }
 
@@ -648,11 +649,10 @@ fn stamp(path: &Path) -> Result<Option<Stamp>> {
         use std::os::unix::fs::PermissionsExt;
         metadata.permissions().mode() & 0o7777
     };
-    #[cfg(not(unix))]
-    let mode = 0o600;
     Ok(Some(Stamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
+        #[cfg(unix)]
         mode,
     }))
 }
@@ -928,9 +928,14 @@ fn backup_settings(base_dir: &Path, name: &str, original: &[u8], now: DateTime<U
 
 /// Remove a copied command that would bill a different profile's key.
 pub fn strip_copied_helper(path: &Path, base_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
     let Some(metadata) = fs::symlink_metadata(path).ok() else {
         return Ok(());
     };
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
     let bytes = fs::read(path)?;
     let mut json: Value = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Copied settings.json is not valid JSON."))?;
@@ -1098,6 +1103,7 @@ pub fn parse_gateway_input(input: &str) -> Result<GatewayInput> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintGate {
     Terminal,
+    #[cfg(unix)]
     InsecureMode,
 }
 
@@ -1132,6 +1138,7 @@ pub fn print_key(
         return Err((1, "cswitch: key unavailable"));
     }
     let mut file = File::open(&path).map_err(|_| (1, "cswitch: key unavailable"))?;
+    #[cfg(unix)]
     let metadata = file
         .metadata()
         .map_err(|_| (1, "cswitch: key unavailable"))?;
