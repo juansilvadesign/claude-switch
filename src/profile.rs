@@ -2533,6 +2533,57 @@ mod tests {
         assert_eq!(fs::read(&mgr.registry_path).unwrap(), registry);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn profile_names_refuse_new_names_outside_the_portable_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("source"), "safe@example.com");
+        let fake = tmp.path().join("fake-claude");
+        let marker = tmp.path().join("claude-ran");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s' ran > {marker}
+case "$2" in
+  login) printf '%s' '{{"oauthAccount":{{"emailAddress":"config@example.com"}}}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+  status) printf '%s' '{{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            marker = shell_quote(&marker.to_string_lossy()),
+        );
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for name in ["work.2", "café", "two words", "a+b"] {
+            assert!(mgr.add_profile_from(name, &source).is_err(), "add: {name}");
+            assert!(
+                mgr.add_profile_from_force(name, &source).is_err(),
+                "force add: {name}"
+            );
+            assert!(
+                mgr.login_profile_with_executable(
+                    name,
+                    false,
+                    None,
+                    LoginMethod::ClaudeAi,
+                    fake.as_os_str(),
+                )
+                .is_err(),
+                "login: {name}"
+            );
+            assert!(!mgr.profile_dir(name).exists(), "{name}");
+            assert!(mgr.get_profile(name).is_err(), "{name}");
+        }
+        assert!(!marker.exists());
+        assert_eq!(
+            mgr.add_profile_from("work-2", &source).unwrap().name,
+            "work-2"
+        );
+    }
+
     #[test]
     fn profile_names_allow_existing_plain_legacy_components() {
         let tmp = TempDir::new().unwrap();
