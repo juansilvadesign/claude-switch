@@ -6,9 +6,9 @@ use crate::atomic;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -63,6 +63,7 @@ pub struct Ledger {
     pub requests: Vec<Request>,
     pub sessions: Vec<Session>,
     pub cursors: Cursors,
+    pub malformed_rows: u64,
 }
 
 #[derive(Debug, Default)]
@@ -83,20 +84,40 @@ fn json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+fn jsonl<T: DeserializeOwned>(path: &Path, malformed_rows: &mut u64) -> Result<Vec<T>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let bytes = fs::read(path)?;
-    bytes
+    Ok(bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).map_err(Into::into))
-        .collect()
+        .filter_map(|line| match serde_json::from_slice(line) {
+            Ok(row) => Some(row),
+            Err(_) => {
+                *malformed_rows += 1;
+                None
+            }
+        })
+        .collect())
+}
+
+pub(super) fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    match fs::read(path) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    atomic::write_private(path, bytes)
+}
+
+fn request_month(request: &Request) -> String {
+    request.time.format("%Y-%m").to_string()
 }
 
 fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    atomic::write(path, &serde_json::to_vec_pretty(value)?)
+    write_if_changed(path, &serde_json::to_vec_pretty(value)?)
 }
 
 fn save_jsonl<T: Serialize>(path: &Path, values: &[T]) -> Result<()> {
@@ -105,7 +126,38 @@ fn save_jsonl<T: Serialize>(path: &Path, values: &[T]) -> Result<()> {
         serde_json::to_writer(&mut bytes, value)?;
         bytes.push(b'\n');
     }
-    atomic::write(path, &bytes)
+    write_if_changed(path, &bytes)
+}
+
+fn create_usage_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    restrict_permissions(path, 0o700)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() || meta.is_dir() => {
+            if meta.permissions().mode() & 0o7777 != mode {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 fn transcript_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -153,6 +205,7 @@ impl Store {
     pub fn load(&self) -> Result<Ledger> {
         let requests_dir = self.dir.join("requests");
         let mut requests = Vec::new();
+        let mut malformed_rows = 0;
         if requests_dir.exists() {
             let mut paths = fs::read_dir(requests_dir)?
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -160,55 +213,83 @@ impl Store {
                 .collect::<Vec<_>>();
             paths.sort();
             for path in paths {
-                requests.extend(jsonl(&path)?);
+                requests.extend(jsonl(&path, &mut malformed_rows)?);
             }
         }
         Ok(Ledger {
             requests,
-            sessions: jsonl(&self.dir.join("sessions.jsonl"))?,
+            sessions: jsonl(&self.dir.join("sessions.jsonl"), &mut malformed_rows)?,
             cursors: json_or_default(&self.dir.join("cursors.json"))?,
+            malformed_rows,
         })
     }
 
-    fn save_data(&self, ledger: &Ledger) -> Result<()> {
-        let mut months = BTreeMap::<String, Vec<&Request>>::new();
-        for request in &ledger.requests {
-            months
-                .entry(request.time.format("%Y-%m").to_string())
-                .or_default()
-                .push(request);
-        }
-        let requests_dir = self.dir.join("requests");
-        if requests_dir.exists() {
-            for entry in fs::read_dir(&requests_dir)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "jsonl")
-                    && let Some(month) = path.file_stem().and_then(|stem| stem.to_str())
-                    && !months.contains_key(month)
-                {
-                    atomic::write(&path, b"")?;
+    fn save_data(&self, ledger: &Ledger, dirty_months: BTreeSet<String>) -> Result<()> {
+        if !dirty_months.is_empty() {
+            let mut months = dirty_months
+                .into_iter()
+                .map(|month| (month, Vec::new()))
+                .collect::<BTreeMap<_, _>>();
+            for request in &ledger.requests {
+                if let Some(rows) = months.get_mut(&request_month(request)) {
+                    rows.push(request);
                 }
             }
+            let requests_dir = self.dir.join("requests");
+            create_usage_directory(&requests_dir)?;
+            for (month, rows) in months {
+                save_jsonl(&requests_dir.join(format!("{month}.jsonl")), &rows)?;
+            }
         }
-        for (month, rows) in months {
-            save_jsonl(
-                &self.dir.join("requests").join(format!("{month}.jsonl")),
-                &rows,
-            )?;
+        save_jsonl(&self.dir.join("sessions.jsonl"), &ledger.sessions)
+    }
+
+    #[cfg(unix)]
+    fn restrict_existing_files(&self) -> io::Result<()> {
+        for name in [
+            ".lock",
+            "sessions.jsonl",
+            "summary.json",
+            "cursors.json",
+            "rates.json",
+            "labels.json",
+        ] {
+            restrict_permissions(&self.dir.join(name), 0o600)?;
         }
-        save_jsonl(&self.dir.join("sessions.jsonl"), &ledger.sessions)?;
+        let requests = self.dir.join("requests");
+        match fs::symlink_metadata(&requests) {
+            Ok(meta) if meta.is_dir() => {
+                restrict_permissions(&requests, 0o700)?;
+                for entry in fs::read_dir(requests)? {
+                    let entry = entry?;
+                    if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                        restrict_permissions(&entry.path(), 0o600)?;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
     pub(crate) fn try_lock(&self) -> Result<Option<File>> {
-        fs::create_dir_all(&self.dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.dir.join(".lock"))?;
+        create_usage_directory(&self.dir)?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(self.dir.join(".lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => {
+                #[cfg(unix)]
+                self.restrict_existing_files()?;
+                Ok(Some(file))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(error) => Err(anyhow::anyhow!(error)),
         }
@@ -224,6 +305,7 @@ impl Store {
         let mut ledger = self.load()?;
         let config = load_config(&self.dir)?;
         let mut report = IngestReport::default();
+        let mut dirty_months = BTreeSet::new();
         let mut keys = ledger
             .requests
             .iter()
@@ -250,7 +332,11 @@ impl Store {
             .map(|(index, session)| ((session.profile.clone(), session.id.clone()), index))
             .collect::<HashMap<_, _>>();
         let mut sources = self.sources.clone();
-        sources.sort_by(|a, b| a.profile.cmp(&b.profile));
+        sources.sort_by(|a, b| {
+            (a.profile != "default")
+                .cmp(&(b.profile != "default"))
+                .then_with(|| a.profile.cmp(&b.profile))
+        });
         for source in sources {
             let mut files = Vec::new();
             transcript_files(&source.directory.join("projects"), &mut files)?;
@@ -282,25 +368,29 @@ impl Store {
                     })
                     .map_or(0, |cursor| cursor.offset);
                 file.seek(SeekFrom::Start(offset))?;
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
-                report.bytes_read += bytes.len() as u64;
-                let complete_len = bytes
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
-                    .map_or(0, |i| i + 1);
-                let partial = complete_len < bytes.len();
+                let mut reader = BufReader::new(file);
+                let mut line = Vec::new();
                 let mut cursor = Cursor {
                     device,
                     inode,
-                    size: metadata.len(),
-                    offset: offset + complete_len as u64,
-                    partial,
+                    size: offset,
+                    offset,
+                    partial: false,
                 };
-                let mut line_offset = offset;
-                for line in bytes[..complete_len].split(|byte| *byte == b'\n') {
-                    let current_offset = line_offset;
-                    line_offset += line.len() as u64 + 1;
+                loop {
+                    line.clear();
+                    let read = reader.read_until(b'\n', &mut line)?;
+                    if read == 0 {
+                        break;
+                    }
+                    report.bytes_read += read as u64;
+                    cursor.size += read as u64;
+                    if line.pop() != Some(b'\n') {
+                        cursor.partial = true;
+                        break;
+                    }
+                    let current_offset = cursor.offset;
+                    cursor.offset = cursor.size;
                     if line.is_empty() {
                         continue;
                     }
@@ -314,7 +404,7 @@ impl Store {
                     {
                         continue;
                     }
-                    let parsed = match parse(line, &source.profile) {
+                    let parsed = match parse(&line, &source.profile) {
                         Ok(Some(parsed)) => parsed,
                         Ok(None) => continue,
                         Err(()) => {
@@ -379,30 +469,39 @@ impl Store {
                         if let Some(existing) = same_key.or(replay) {
                             report.duplicates += 1;
                             let old = &mut ledger.requests[existing];
+                            if old.profile != request.profile {
+                                // Copied history cannot replace a row from the source
+                                // that first supplied it.
+                                continue;
+                            }
+                            let previous_touch_count = old.touch_count;
                             merge_touch_signals(old, &request);
-                            if old.sidechain || request.sidechain {
+                            let replace = if old.sidechain || request.sidechain {
                                 if same_key.is_none()
                                     && !ledger.cursors.sidechain_replays.contains(&request.key)
                                 {
                                     ledger.cursors.sidechain_replays.push(request.key.clone());
                                 }
                                 if old.sidechain && !request.sidechain {
-                                    let old_key = old.key.clone();
-                                    transfer_touch_signals(old, &mut request);
-                                    keys.remove(&old_key);
+                                    keys.remove(&old.key);
                                     keys.insert(request.key.clone(), existing);
-                                    *old = request;
-                                } else if old.sidechain == request.sidechain
-                                    && request.output > old.output
-                                {
-                                    transfer_touch_signals(old, &mut request);
-                                    *old = request;
+                                    true
+                                } else {
+                                    old.sidechain == request.sidechain
+                                        && request.output > old.output
                                 }
-                            } else if request.output > old.output {
+                            } else {
                                 // Streamed copies carry cumulative output. Keep the
                                 // largest count, including across separate ingest runs.
+                                request.output > old.output
+                            };
+                            if replace {
+                                dirty_months.insert(request_month(&request));
+                                dirty_months.insert(request_month(old));
                                 transfer_touch_signals(old, &mut request);
                                 *old = request;
+                            } else if old.touch_count != previous_touch_count {
+                                dirty_months.insert(request_month(old));
                             }
                         } else {
                             if let Some(id) = &request.message_id {
@@ -412,6 +511,7 @@ impl Store {
                                 );
                             }
                             keys.insert(request.key.clone(), ledger.requests.len());
+                            dirty_months.insert(request_month(&request));
                             ledger.requests.push(request);
                             report.new_requests += 1;
                         }
@@ -419,7 +519,6 @@ impl Store {
                 }
                 // A concurrent writer may append while we read. Keep the exact
                 // observed byte count so the next pass checks for new data.
-                cursor.size = offset + bytes.len() as u64;
                 ledger.cursors.files.insert(path_key, cursor);
             }
         }
@@ -432,7 +531,14 @@ impl Store {
         ledger.cursors.duplicates += report.duplicates;
         ledger.cursors.malformed += report.malformed;
         ledger.cursors.synthetic_skipped += report.synthetic_skipped;
-        self.save_data(&ledger)?;
+        if ledger.requests.is_empty()
+            && ledger.sessions.is_empty()
+            && ledger.cursors.files.is_empty()
+            && !self.dir.join("summary.json").exists()
+        {
+            return Ok(report);
+        }
+        self.save_data(&ledger, dirty_months)?;
         super::report::refresh_summary(self, &ledger)?;
         // Cursor is last: a failed data or summary write leaves a harmless
         // replay for deduplication on the next ingest.
@@ -452,14 +558,29 @@ impl Store {
             .map(|session| session.id.clone())
             .collect::<std::collections::HashSet<_>>();
         let before = ledger.requests.len();
-        ledger.requests.retain(|row| row.profile != profile);
-        ledger.sessions.retain(|row| row.profile != profile);
-        ledger.cursors.files.retain(|path, _| {
-            !self.sources.iter().any(|source| {
-                source.profile == profile && Path::new(path).starts_with(&source.directory)
-            })
+        let mut dirty_months = BTreeSet::new();
+        ledger.requests.retain(|row| {
+            if row.profile == profile {
+                dirty_months.insert(request_month(row));
+                false
+            } else {
+                true
+            }
         });
-        self.save_data(&ledger)?;
+        ledger.sessions.retain(|row| row.profile != profile);
+        if before != ledger.requests.len() {
+            // Publish the cursor reset first so an interrupted purge can still
+            // recover rows from surviving sources, including legacy duplicates.
+            ledger.cursors.files.clear();
+        } else {
+            ledger.cursors.files.retain(|path, _| {
+                !self.sources.iter().any(|source| {
+                    source.profile == profile && Path::new(path).starts_with(&source.directory)
+                })
+            });
+        }
+        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
+        self.save_data(&ledger, dirty_months)?;
         let mut labels = load_labels(&self.dir)?;
         labels.sessions.retain(|session, _| {
             !removed_sessions.contains(session)
@@ -472,7 +593,6 @@ impl Store {
             save_json(&self.dir.join("labels.json"), &labels)?;
         }
         super::report::refresh_summary(self, &ledger)?;
-        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
         Ok(before - ledger.requests.len())
     }
 }
@@ -835,6 +955,289 @@ mod tests {
         assert_eq!(store.load().unwrap().requests.len(), 3);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn incremental_ingest_leaves_unchanged_ledger_files_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, store, projects) = setup();
+        let transcript = projects.join("source.jsonl");
+        let january = row("jan", "jan", "sample");
+        let february = row("feb", "feb", "sample").replace("2030-01-01", "2030-02-01");
+        fs::write(&transcript, format!("{january}{february}")).unwrap();
+        store.ingest().unwrap();
+        let paths = [
+            "requests/2030-01.jsonl",
+            "requests/2030-02.jsonl",
+            "sessions.jsonl",
+            "summary.json",
+            "cursors.json",
+            "rates.json",
+            ".lock",
+        ];
+        let inodes = || paths.map(|path| fs::metadata(store.dir.join(path)).unwrap().ino());
+        let before = inodes();
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+        assert_eq!(inodes(), before);
+
+        let extra = row("extra", "extra", "sample").replace("2030-01-01", "2030-02-02");
+        let mut writer = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writer.write_all(extra.as_bytes()).unwrap();
+        assert_eq!(store.ingest().unwrap().new_requests, 1);
+        let after = inodes();
+        let changed = paths
+            .into_iter()
+            .zip(before.into_iter().zip(after))
+            .filter_map(|(path, (old, new))| (old != new).then_some(path))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changed,
+            [
+                "requests/2030-02.jsonl",
+                "sessions.jsonl",
+                "summary.json",
+                "cursors.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn ingest_persists_tool_touches_on_same_output_duplicates() {
+        let (tmp, store, projects) = setup();
+        let (root, alpha, _) = configured_projects(&tmp, &store);
+        let path = projects.join("stream.jsonl");
+        let text = streamed_copy(
+            "2030-01-01T12:00:00Z",
+            "req-1",
+            40,
+            &root,
+            json!({"type":"text","text":"synthetic"}),
+            false,
+        );
+        fs::write(&path, text).unwrap();
+        store.ingest().unwrap();
+        let first = store.load().unwrap();
+        assert_eq!(first.requests[0].touch_count, 0);
+
+        let tool = streamed_copy(
+            "2030-01-01T12:00:01Z",
+            "req-1",
+            40,
+            &root,
+            json!({"type":"tool_use","id":"toolu_synthetic_read","name":"Read",
+                "input":{"file_path":alpha.join("src/lib.rs")}}),
+            false,
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(tool.as_bytes())
+            .unwrap();
+        let report = store.ingest().unwrap();
+
+        assert_eq!(report.duplicates, 1);
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.requests.len(), 1);
+        let row = &ledger.requests[0];
+        assert_eq!(row.output, 40);
+        assert_eq!(row.time, first.requests[0].time);
+        assert_eq!(row.touch_count, 1);
+        assert_eq!(row.touched_projects, ["blue/alpha"]);
+    }
+
+    #[test]
+    fn ingest_moves_replaced_rows_between_month_files() {
+        let (_tmp, store, projects) = setup();
+        let path = projects.join("source.jsonl");
+        let first = row("move", "move", "sample");
+        fs::write(&path, &first).unwrap();
+        store.ingest().unwrap();
+        let replacement = first
+            .replace("2030-01-01", "2030-02-01")
+            .replace("\"output_tokens\":20", "\"output_tokens\":21");
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        writer.write_all(replacement.as_bytes()).unwrap();
+
+        store.ingest().unwrap();
+
+        assert!(
+            fs::read(store.dir.join("requests/2030-01.jsonl"))
+                .unwrap()
+                .is_empty()
+        );
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.requests.len(), 1);
+        assert_eq!(ledger.requests[0].output, 21);
+        assert!(store.dir.join("requests/2030-02.jsonl").is_file());
+    }
+
+    fn copied_history_fixture() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = |name| tmp.path().join(name).join("projects/history.jsonl");
+        let default = history("default");
+        let alice = history("alice");
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        fs::write(&default, row("m1", "r1", "s1") + &row("m2", "r2", "s2")).unwrap();
+        fs::create_dir_all(alice.parent().unwrap()).unwrap();
+        fs::copy(&default, &alice).unwrap();
+        let store = Store::new(
+            tmp.path().join("usage"),
+            vec![
+                Source {
+                    profile: "alice".into(),
+                    directory: tmp.path().join("alice"),
+                },
+                Source {
+                    profile: "default".into(),
+                    directory: tmp.path().join("default"),
+                },
+            ],
+        );
+        (tmp, store)
+    }
+
+    #[test]
+    fn copied_history_prefers_default_to_a_named_copy() {
+        let (_tmp, store) = copied_history_fixture();
+
+        store.ingest().unwrap();
+
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.requests.len(), 2);
+        assert!(ledger.requests.iter().all(|row| row.profile == "default"));
+
+        let copy = store.sources[0].directory.join("projects/history.jsonl");
+        let streamed =
+            row("m1", "r1", "s1").replace("\"output_tokens\":20", "\"output_tokens\":21");
+        let mut writer = OpenOptions::new().append(true).open(copy).unwrap();
+        writer.write_all(streamed.as_bytes()).unwrap();
+        store.ingest().unwrap();
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|row| row.profile == "default")
+        );
+    }
+
+    #[test]
+    fn copied_history_is_recovered_from_surviving_source_after_purge() {
+        let (_tmp, mut store) = copied_history_fixture();
+        // Model a legacy ledger where Alice ingested first and the default
+        // cursor subsequently advanced past the same deduplicated requests.
+        let default = store.sources.pop().unwrap();
+        store.ingest().unwrap();
+        store.sources.push(default);
+        store.ingest().unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(before.requests.len(), 2);
+        assert!(before.requests.iter().all(|row| row.profile == "alice"));
+        assert_eq!(before.cursors.files.len(), 2);
+
+        assert_eq!(store.purge_profile("alice").unwrap(), 2);
+        store.sources.retain(|source| source.profile != "alice");
+        store.ingest().unwrap();
+
+        let after = store.load().unwrap();
+        assert_eq!(after.requests.len(), 2);
+        assert!(after.requests.iter().all(|row| row.profile == "default"));
+        assert_eq!(
+            after
+                .requests
+                .iter()
+                .map(|row| &row.key)
+                .collect::<Vec<_>>(),
+            before
+                .requests
+                .iter()
+                .map(|row| &row.key)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_files_are_private_on_creation_and_after_migration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, store, projects) = setup();
+        fs::write(projects.join("source.jsonl"), row("m1", "r1", "s1")).unwrap();
+        store.ingest().unwrap();
+        super::super::report::label(&store, "s1", "workspace/project").unwrap();
+        let files = [
+            ".lock",
+            "sessions.jsonl",
+            "summary.json",
+            "cursors.json",
+            "rates.json",
+            "labels.json",
+            "requests/2030-01.jsonl",
+        ];
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let assert_modes = || {
+            assert_eq!(mode(&store.dir), 0o700);
+            assert_eq!(mode(&store.dir.join("requests")), 0o700);
+            for name in files {
+                assert_eq!(mode(&store.dir.join(name)), 0o600, "{name}");
+            }
+        };
+        assert_modes();
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            store.dir.join("requests"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        for name in files {
+            fs::set_permissions(store.dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let rates_before = fs::read(store.dir.join("rates.json")).unwrap();
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert_modes();
+        assert_eq!(
+            fs::read(store.dir.join("rates.json")).unwrap(),
+            rates_before
+        );
+    }
+
+    #[test]
+    fn malformed_ledger_rows_are_counted_and_do_not_block_purge() {
+        let (tmp, mut store, projects) = setup();
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join("projects")).unwrap();
+        fs::write(projects.join("sample.jsonl"), row("m1", "r1", "s1")).unwrap();
+        fs::write(other.join("projects/other.jsonl"), row("m2", "r2", "s2")).unwrap();
+        store.sources.push(Source {
+            profile: "other".into(),
+            directory: other,
+        });
+        store.ingest().unwrap();
+        let month = store.dir.join("requests/2030-01.jsonl");
+        let rows = fs::read_to_string(&month).unwrap();
+        let (first, rest) = rows.split_once('\n').unwrap();
+        fs::write(&month, format!("{first}\ninvalid ledger row\n{rest}")).unwrap();
+
+        let loaded = store.load();
+        assert!(loaded.is_ok());
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.requests.len(), 2);
+        assert_eq!(loaded.malformed_rows, 1);
+        let (report, _) = super::super::report::verify(&store).unwrap();
+        assert!(report.contains("1 unreadable lines"), "{report}");
+
+        assert_eq!(store.purge_profile("sample").unwrap(), 1);
+        let remaining = store.load().unwrap();
+        assert_eq!(remaining.malformed_rows, 0);
+        assert_eq!(remaining.requests.len(), 1);
+        assert_eq!(remaining.requests[0].profile, "other");
+    }
+
     #[test]
     fn transcript_deletion_does_not_delete_ledger_rows() {
         // Known-bad: rebuilding the ledger from only currently present transcripts.
@@ -885,6 +1288,32 @@ mod tests {
         drop(lock);
         assert_eq!(store.ingest().unwrap().new_requests, 1);
         assert_eq!(store.load().unwrap().requests.len(), 1);
+    }
+
+    #[test]
+    fn ingested_session_titles_are_capped_at_two_hundred_characters() {
+        let (_tmp, store, projects) = setup();
+        let long = "é".repeat(10_000);
+        let lines = [
+            json!({"type":"user","timestamp":"2030-01-01T12:00:00Z",
+                "sessionId":"sample","message":{"content":format!("/rename {long}")}}),
+            json!({"type":"custom-title","sessionId":"sample","customTitle":long}),
+            json!({"type":"system","subtype":"ai-title","sessionId":"sample","aiTitle":long}),
+        ];
+        let text = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        fs::write(projects.join("titles.jsonl"), text).unwrap();
+
+        store.ingest().unwrap();
+
+        let ledger = store.load().unwrap();
+        let titles = &ledger.sessions[0].titles;
+        assert_eq!(titles.len(), 3);
+        for title in titles {
+            assert_eq!(title.value, "é".repeat(200));
+        }
     }
 
     #[test]

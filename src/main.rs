@@ -46,11 +46,15 @@ impl Cli {
         let raw: Vec<OsString> = input.into_iter().map(Into::into).collect();
         let mut cli = <Self as Parser>::try_parse_from(raw.clone())?;
         if let Some(Commands::Use { args, .. }) = &mut cli.command {
-            // Clap consumes the `--` separator. Claude must receive it as typed.
+            // Only the first argument after the profile can be cswitch's separator.
             if let Some(use_index) = raw.iter().enumerate().skip(1).find_map(|(index, part)| {
                 if part == "use" { Some(index) } else { None }
             }) {
-                *args = raw.iter().skip(use_index + 2).cloned().collect();
+                let trailing = &raw[use_index + 2..];
+                *args = trailing
+                    .strip_prefix(&[OsString::from("--")])
+                    .unwrap_or(trailing)
+                    .to_vec();
             }
         }
         Ok(cli)
@@ -694,7 +698,7 @@ fn sync_header(name: &str, dry_run: bool) -> String {
 }
 
 fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Path) -> String {
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 11];
     let mut rows = Vec::<(&str, &str, Option<String>)>::new();
     for entry in &report.entries {
         let skill = &entry.name;
@@ -702,6 +706,17 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             SyncAction::Linked => (0, if dry_run { "would link" } else { "linked" }, None),
             SyncAction::AlreadyLinked => {
                 counts[1] += 1;
+                continue;
+            }
+            SyncAction::Copied { backup } => (
+                9,
+                "copied",
+                backup
+                    .as_ref()
+                    .map(|path| format!("backup: {}", pretty_path(path, home))),
+            ),
+            SyncAction::AlreadyCopied => {
+                counts[10] += 1;
                 continue;
             }
             SyncAction::Migrated { backup } => (
@@ -757,7 +772,7 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             None => format!("  {label:<label_width$}  {skill}"),
         });
     }
-    lines.push(format!(
+    let mut summary = format!(
         "  counts: linked {}, already linked {}, migrated {}, adopted {}, diverged {}, foreign link {}, removed {}, profile-only {}, failed {}",
         counts[0],
         counts[1],
@@ -768,7 +783,14 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
         counts[6],
         counts[7],
         counts[8]
-    ));
+    );
+    if counts[9] > 0 || counts[10] > 0 {
+        summary.push_str(&format!(
+            ", copied {}, already copied {}",
+            counts[9], counts[10]
+        ));
+    }
+    lines.push(summary);
     lines.join("\n") + "\n"
 }
 
@@ -1341,12 +1363,20 @@ mod tests {
     }
 
     #[test]
-    fn use_passes_double_dash_verbatim() {
-        // Clap normally consumes its own argument separator.
+    fn use_drops_only_the_separator_after_the_profile() {
         assert_eq!(
             use_args(&["cswitch", "use", "personal", "--", "-p", "two words"]),
-            ["--", "-p", "two words"]
+            ["-p", "two words"]
         );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "--", "--", "x"]),
+            ["--", "x"]
+        );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "-p", "--", "x"]),
+            ["-p", "--", "x"]
+        );
+        assert!(use_args(&["cswitch", "use", "personal", "--"]).is_empty());
     }
 
     #[test]
@@ -1424,6 +1454,68 @@ mod tests {
         };
         let short_output = format_sync_report("work", &short, false, tmp.path());
         assert_eq!(short_output.lines().nth(1), Some("  linked  z"));
+    }
+
+    #[test]
+    fn sync_output_reports_copies_separately_from_links() {
+        let tmp = TempDir::new().unwrap();
+        let report = SyncReport {
+            entries: vec![
+                SyncEntry {
+                    name: "new".into(),
+                    action: SyncAction::Copied { backup: None },
+                },
+                SyncEntry {
+                    name: "existing".into(),
+                    action: SyncAction::AlreadyCopied,
+                },
+            ],
+        };
+
+        let output = format_sync_report("work", &report, false, tmp.path());
+
+        assert_eq!(output.lines().nth(1), Some("  copied  new"));
+        assert!(output.contains("counts: linked 0,"));
+        assert!(output.contains(", copied 1, already copied 1"));
+    }
+
+    #[test]
+    fn sync_refuses_to_recreate_a_missing_profile_during_sync_all() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let claude_home = home.join(".claude");
+        let manager =
+            ProfileManager::with_paths(home.join(".claude-switch"), claude_home.clone()).unwrap();
+        let seed = home.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        manager.add_profile_from("missing", &seed).unwrap();
+        manager.add_profile_from("good", &seed).unwrap();
+        fs::remove_dir_all(manager.profile_dir("missing")).unwrap();
+        fs::create_dir_all(claude_home.join("skills")).unwrap();
+        fs::write(claude_home.join("skills/alpha"), "shared").unwrap();
+        let opts = SyncOptions {
+            dry_run: false,
+            adopt: Vec::new(),
+        };
+
+        let (output, failed) = sync_profile_blocks(
+            &manager,
+            &["missing".into(), "good".into()],
+            &opts,
+            home,
+            true,
+        )
+        .unwrap();
+
+        assert!(failed);
+        assert!(output.starts_with("missing:\n  error: Profile directory"));
+        assert!(output.contains("Re-add it with: cswitch add missing"));
+        assert!(output.contains("\ngood:\n"));
+        assert_eq!(
+            fs::read(manager.profile_dir("good").join("skills/alpha")).unwrap(),
+            b"shared"
+        );
+        assert!(!manager.profile_dir("missing").exists());
     }
 
     #[test]

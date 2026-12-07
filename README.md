@@ -125,7 +125,7 @@ Codex profiles cannot be copied or refreshed from a Claude session. Claude API k
 
 ## Token usage
 
-`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. It stores token counters, model IDs, timestamps, session titles, and project signals; it does not store prompts or tool inputs. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
+`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. Ledger rows and session records store token counters, model IDs, timestamps, project signals, absolute working directories (`cwd`), transcript file paths, and session titles up to 200 characters. Prompts and tool inputs are never stored. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
 
 ```bash
 cswitch usage --since 30d --by project
@@ -219,7 +219,7 @@ A profile is a copy of your **config directory**. That boundary decides everythi
 | | Carries over |
 |---|---|
 | Settings (`settings.json`) | Yes |
-| **User-level** skills — `~/.claude/skills/` | Yes, linked one by one |
+| **User-level** skills — `~/.claude/skills/` | Yes, linked one by one, with a copy fallback on Windows |
 | Project trust and onboarding state | Yes |
 | MCP server **definitions** | Yes |
 | **Project-level** skills — `<your-repo>/.claude/skills/` | **No** — they belong to the repo, not the config directory |
@@ -230,9 +230,9 @@ Each user-level skill in `~/.claude/skills/` is linked through its source entry.
 
 ## Skills sync
 
-`~/.claude/skills/` is the read-only source for shared user-level skills. `cswitch sync --all` adds an absolute link for each eligible skill in each registered profile. Run `cswitch sync personal --dry-run` to preview changes. `cswitch use personal` also syncs before launching Claude; sync errors produce a warning and do not stop the launch. Arguments after the profile name, including `--resume`, `-p`, `--model`, `--help`, and `--`, pass through to Claude.
+`~/.claude/skills/` is the read-only source for shared user-level skills. `cswitch sync --all` adds an absolute link for each eligible skill in each registered profile. Run `cswitch sync personal --dry-run` to preview changes. `cswitch use personal` also syncs before launching Claude; sync errors produce a warning and do not stop the launch. Arguments after the profile name pass through to Claude. If the first argument after the name is `--`, cswitch consumes that separator and forwards every argument that follows it.
 
-Sync skips dotfiles and `synced/`. Each profile keeps its own `skills/synced/`; sync never reads or changes it. Existing links to the matching source entry stay in place. Links elsewhere stay in place and are reported as foreign. A real file or directory whose full tree is byte-identical to the source is moved to `~/.claude-switch/backups/skills/<profile>/<skill>-<UTC timestamp>` and replaced with a link. A differing copy is reported as diverged and kept; `cswitch sync personal --adopt <skill>` backs it up and links the source instead. Profile-only entries are kept, except dangling links into the source directory, which are removed when that source directory exists. A missing source directory causes no changes.
+Sync skips dotfiles and `synced/`. Each profile keeps its own `skills/synced/`; sync never reads or changes it. Existing links to the matching source entry stay in place. Links elsewhere stay in place and are reported as foreign. A real file or directory whose full tree is byte-identical to the source is moved to `~/.claude-switch/backups/skills/<profile>/<skill>-<UTC timestamp>` and replaced with a link. A differing copy is reported as diverged and kept; `cswitch sync personal --adopt <skill>` backs it up and links the source instead. Profile-only entries are kept, except dangling links into the source directory, which are removed when that source directory exists. A missing source directory causes no changes. On Windows, when cswitch cannot create a link, it can copy the skill instead. Existing identical copies stay in place until linking becomes available. If the source later changes, the copy is reported as diverged and remains in place unless you explicitly adopt the source.
 
 Two consequences worth expecting:
 
