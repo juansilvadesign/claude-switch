@@ -159,7 +159,7 @@ pub fn project_for_path(path: &Path, config: &Config) -> Option<(String, String)
         .filter_map(|glob| prefix_match(glob, relative).map(|depth| (depth, glob)))
         .max_by_key(|(depth, _)| *depth)?;
     let parts = components(relative);
-    let name = parts.get(depth - 1)?.clone();
+    let name = parts.get(depth.checked_sub(1)?)?.clone();
     let workspace = workspace_for(relative, config).unwrap_or_else(|| "(unattributed)".into());
     Some((workspace.clone(), format!("{workspace}/{name}")))
 }
@@ -675,6 +675,23 @@ mod tests {
             (result.project.as_str(), result.signal),
             ("blue/alpha", "files")
         );
+    }
+
+    #[test]
+    fn empty_project_glob_matches_no_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let path = root.join("project");
+        fs::create_dir_all(&path).unwrap();
+        let mut config = Config {
+            superproject: Some(root),
+            ..Config::default()
+        };
+        let no_match = project_for_path(&path, &config);
+        config.project_globs.push(String::new());
+
+        assert_eq!(no_match, None);
+        assert_eq!(project_for_path(&path, &config), no_match);
     }
 
     #[test]

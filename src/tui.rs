@@ -55,6 +55,7 @@ enum Mode {
     /// side effect is named before it happens.
     AddChoice,
     LoginName,
+    FinishingUsageRefresh,
     Message(String, bool),
 }
 
@@ -63,6 +64,10 @@ enum Mode {
 /// which restores the terminal around it and rebuilds it afterwards.
 #[derive(Debug, Clone, PartialEq)]
 enum PendingAction {
+    Launch {
+        name: String,
+        tool: Tool,
+    },
     /// Authenticate a brand-new profile as a different Claude account.
     Login {
         name: String,
@@ -564,9 +569,28 @@ impl App {
         result
     }
 
+    fn take_ready_action(&mut self) -> Option<PendingAction> {
+        if self.mode == Mode::FinishingUsageRefresh {
+            if self.ingest_rx.is_some() {
+                return None;
+            }
+            self.mode = Mode::Normal;
+        }
+        self.pending.take()
+    }
+
+    fn handle_finishing_usage_refresh(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+            self.mode = Mode::Normal;
+        }
+    }
+
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             self.tick(Instant::now());
+            if let Some(action) = self.take_ready_action() {
+                self.run_pending(action, terminal)?;
+            }
             terminal.draw(|f| self.render(f))?;
 
             if event::poll(self.poll_wait())?
@@ -620,16 +644,11 @@ impl App {
                             return Ok(());
                         }
                     }
+                    Mode::FinishingUsageRefresh => self.handle_finishing_usage_refresh(key.code),
                     Mode::Message(_, _) => {
                         self.mode = Mode::Normal;
                     }
                 }
-            }
-
-            // Anything that needs the bare terminal runs here, between frames,
-            // so the TUI is fully torn down before `claude` takes over stdin.
-            if let Some(action) = self.pending.take() {
-                self.run_pending(action, terminal)?;
             }
         }
     }
@@ -643,6 +662,10 @@ impl App {
         // `select` is only set when a profile actually landed in the registry,
         // so a failed attempt leaves the current selection alone.
         let (name, result, method) = match action {
+            PendingAction::Launch { name, tool } => {
+                println!("Launching {} with profile '{}'…", tool.label(), name);
+                return self.manager.launch_profile(&name, &[]);
+            }
             PendingAction::Login { name, method } => {
                 let result = self.manager.login_profile(&name, false, None, method);
                 (name, result, Some(method))
@@ -749,7 +772,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -784,11 +807,13 @@ impl App {
                         );
                         return Ok(false);
                     }
-                    let name = p.name.clone();
-                    let tool = p.tool.clone();
-                    ratatui::restore();
-                    println!("Launching {} with profile '{}'…", tool.label(), name);
-                    self.manager.launch_profile(&name, &[])?;
+                    self.pending = Some(PendingAction::Launch {
+                        name: p.name.clone(),
+                        tool: p.tool.clone(),
+                    });
+                    if self.ingest_rx.is_some() {
+                        self.mode = Mode::FinishingUsageRefresh;
+                    }
                 }
             }
 
@@ -912,7 +937,7 @@ impl App {
                 if let Some(profile) = self.selected_profile() {
                     let name = profile.name.clone();
                     let check = key::validate_key_input(&self.key_buffer)
-                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false));
+                        .and_then(|_| key::precheck_set_key(&self.manager, &name, false, false));
                     self.mode = match check {
                         Ok(()) => Mode::GatewayEntry,
                         Err(error) => {
@@ -1013,6 +1038,7 @@ impl App {
             &name,
             &input,
             &self.executable,
+            false,
             false,
             &gateway,
             save_defaults,
@@ -1148,7 +1174,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -1234,7 +1260,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -1299,6 +1325,20 @@ impl App {
             Mode::AddName => self.render_add_name_popup(f),
             Mode::AddChoice => self.render_add_choice_popup(f),
             Mode::LoginName => self.render_login_name_popup(f),
+            Mode::FinishingUsageRefresh => {
+                let area = centered_rect(60, 5, f.area());
+                f.render_widget(Clear, area);
+                f.render_widget(
+                    Paragraph::new("finishing usage refresh…\nEsc or Enter to launch now")
+                        .alignment(Alignment::Center)
+                        .block(
+                            Block::default()
+                                .borders(Borders::ALL)
+                                .style(Style::default().bg(PANEL)),
+                        ),
+                    area,
+                );
+            }
             Mode::Message(msg, is_err) => self.render_message(f, msg, *is_err),
             _ => {}
         }
@@ -2731,6 +2771,35 @@ mod tests {
     }
 
     #[test]
+    fn t4_foreign_env_credentials_refuse_before_gateway_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("api", Some("user@example.com"))]);
+        let profile = app.manager.profile_dir("api");
+        fs::create_dir_all(&profile).unwrap();
+        let path = profile.join("settings.json");
+        let settings =
+            br#"{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY","OTHER":"keep"}}"#;
+        fs::write(&path, settings).unwrap();
+        app.handle_normal_key(KeyCode::Char('p'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::KeyEntry);
+        for ch in "TESTKEY".chars() {
+            app.handle_key_entry(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+
+        app.handle_key_entry(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+
+        assert!(matches!(&app.mode, Mode::Message(message, true)
+            if message.contains("ANTHROPIC_AUTH_TOKEN") && !message.contains("CANARY")));
+        assert!(app.key_buffer.is_empty());
+        assert!(!key::key_path(&app.manager.base_dir, "api").exists());
+        assert!(!key::manifest_path(&app.manager.base_dir, "api").exists());
+        assert_eq!(fs::read(&path).unwrap(), settings);
+    }
+
+    #[test]
     fn g13_gateway_modes_hide_pasted_token_and_abort_clears_both_buffers() {
         // Known-bad: a pasted JSON token reaches a TUI frame or survives cancellation.
         let tmp = TempDir::new().unwrap();
@@ -2744,6 +2813,7 @@ mod tests {
             "api",
             "TESTKEY",
             &executable,
+            false,
             false,
             &parsed,
             true,
@@ -4010,6 +4080,67 @@ mod tests {
         assert_eq!(row[money + 6], "│");
         for width in 1..20 {
             let _ = render_text_at(&mut app, width, 20);
+        }
+    }
+
+    #[test]
+    fn launch_with_pending_ingest_waits_until_usage_refresh_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("plan", Some("plan@example.com"))]);
+        let (release, blocked) = mpsc::channel::<()>();
+        app.start_ingest_with(move || {
+            let _ = blocked.recv();
+            IngestOutcome::Updated
+        });
+
+        app.handle_normal_key(KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::FinishingUsageRefresh);
+        assert!(app.take_ready_action().is_none());
+        assert!(render_text(&mut app).contains("finishing usage refresh…"));
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.ingest_rx.is_some() && Instant::now() < deadline {
+            app.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.ingest_rx.is_none());
+        assert_eq!(
+            app.take_ready_action(),
+            Some(PendingAction::Launch {
+                name: "plan".into(),
+                tool: Tool::Claude
+            })
+        );
+        assert!(app.take_ready_action().is_none());
+    }
+
+    #[test]
+    fn launch_with_pending_ingest_allows_escape_or_enter_to_skip_wait() {
+        let tmp = TempDir::new().unwrap();
+        for key in [KeyCode::Esc, KeyCode::Enter] {
+            let mut app = make_app(&tmp, &[("plan", Some("plan@example.com"))]);
+            let (release, blocked) = mpsc::channel::<()>();
+            app.start_ingest_with(move || {
+                let _ = blocked.recv();
+                IngestOutcome::Updated
+            });
+
+            app.handle_normal_key(KeyCode::Enter, KeyModifiers::NONE)
+                .unwrap();
+            assert!(app.take_ready_action().is_none());
+            app.handle_finishing_usage_refresh(key);
+
+            assert!(app.ingest_rx.is_some());
+            assert_eq!(
+                app.take_ready_action(),
+                Some(PendingAction::Launch {
+                    name: "plan".into(),
+                    tool: Tool::Claude
+                })
+            );
+            release.send(()).unwrap();
         }
     }
 

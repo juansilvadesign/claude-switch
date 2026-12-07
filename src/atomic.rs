@@ -6,12 +6,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Replace one file only after its complete contents have reached the filesystem.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_inner(path, bytes, true).map(|_| ())
+    write_inner(path, bytes, true, false).map(|_| ())
 }
 
-/// Publish a complete new file, leaving an existing file untouched even in a race.
+/// Atomically replace a private file, creating it with owner-only access on Unix.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if cfg!(unix) {
+        write_inner(path, bytes, true, true).map(|_| ())
+    } else {
+        write(path, bytes)
+    }
+}
+
+/// Publish a complete new private file, leaving an existing file untouched even in a race.
 pub fn write_once(path: &Path, bytes: &[u8]) -> Result<bool> {
-    write_inner(path, bytes, false)
+    write_inner(path, bytes, false, true)
 }
 
 /// Create a private temporary file before any bytes are written to it.
@@ -41,24 +50,19 @@ pub fn create_private_temp(dir: &Path) -> Result<(PathBuf, fs::File)> {
     unreachable!()
 }
 
-pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().expect("file has a parent");
-    let (temporary, mut file) = create_private_temp(parent)?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(temporary);
-    result
-}
-
-fn write_inner(path: &Path, bytes: &[u8], replace: bool) -> Result<bool> {
+fn write_inner(path: &Path, bytes: &[u8], replace: bool, private: bool) -> Result<bool> {
     let parent = path.parent().expect("file has a parent");
     fs::create_dir_all(parent)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     let mut index = 0;
     let (temporary, mut file) = loop {
         let candidate = parent.join(format!(
@@ -68,11 +72,7 @@ fn write_inner(path: &Path, bytes: &[u8], replace: bool) -> Result<bool> {
             stamp,
             index
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
             Err(error) => return Err(error.into()),
