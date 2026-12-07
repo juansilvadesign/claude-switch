@@ -603,7 +603,12 @@ impl Store {
         super::metrics::append_history(&self.dir, &self.sources)?;
         // Cursor is last: a failed data or summary write leaves a harmless
         // replay for deduplication on the next ingest.
-        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
+        let cursors_path = self.dir.join("cursors.json");
+        save_json(&cursors_path, &ledger.cursors)?;
+        File::options()
+            .write(true)
+            .open(cursors_path)?
+            .set_modified(SystemTime::now())?;
         Ok(report)
     }
 

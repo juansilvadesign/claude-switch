@@ -94,12 +94,10 @@ pub fn read(dir: &Path) -> Option<Hourly> {
     if value.version != 1 {
         return None;
     }
-    // A cursor update or snapshot append is also evidence of a refresh,
-    // even when it did not change the hourly totals.
-    for name in ["cursors.json", "limits.jsonl"] {
-        if let Ok(modified) = fs::metadata(dir.join(name)).and_then(|meta| meta.modified()) {
-            value.generated_at = value.generated_at.max(DateTime::from(modified));
-        }
+    // Cursors are saved last and stamped after each completed ingest,
+    // including refreshes that leave the hourly rows unchanged.
+    if let Ok(modified) = fs::metadata(dir.join("cursors.json")).and_then(|meta| meta.modified()) {
+        value.generated_at = value.generated_at.max(DateTime::from(modified));
     }
     Some(value)
 }
@@ -1439,6 +1437,45 @@ mod persistence_tests {
 
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn usage_metric_files_refresh_without_new_data_moves_the_cache_age() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, profile) = metric_store(&tmp);
+        write_metric_transcript(&profile);
+        store.ingest().unwrap();
+
+        let hourly_path = store.dir.join("hourly.json");
+        let cursors_path = store.dir.join("cursors.json");
+        let old = Utc::now() - Duration::hours(25);
+        let mut hourly: Hourly = serde_json::from_slice(&fs::read(&hourly_path).unwrap()).unwrap();
+        hourly.generated_at = old;
+        fs::write(&hourly_path, serde_json::to_vec_pretty(&hourly).unwrap()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cursors_path)
+            .unwrap()
+            .set_modified(old.into())
+            .unwrap();
+        let paths = [&hourly_path, &cursors_path];
+        let before = paths.map(|path| fs::read(path).unwrap());
+        #[cfg(unix)]
+        let inodes_before = paths.map(|path| fs::metadata(path).unwrap().ino());
+
+        assert_eq!(store.ingest().unwrap().bytes_read, 0);
+
+        assert!(read(&store.dir).unwrap().generated_at > Utc::now() - Duration::minutes(1));
+        assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
+        #[cfg(unix)]
+        assert_eq!(
+            paths.map(|path| fs::metadata(path).unwrap().ino()),
+            inodes_before
+        );
+        assert!(!store.dir.join("limits.jsonl").exists());
     }
 
     #[test]
