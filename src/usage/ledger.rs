@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone)]
 pub struct Source {
@@ -160,6 +161,59 @@ fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn is_atomic_temp_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(4, '.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }) && parts.next().is_some_and(|file| !file.is_empty())
+}
+
+fn remove_stale_usage_temps(dir: &Path) -> io::Result<()> {
+    const SAFE_AGE: Duration = Duration::from_secs(15 * 60);
+    let now = SystemTime::now();
+    for directory in [dir.to_path_buf(), dir.join("requests")] {
+        match fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_name().to_str().is_some_and(is_atomic_temp_name) {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_file()
+                && metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age > SAFE_AGE)
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn transcript_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -302,6 +356,7 @@ impl Store {
                 ..IngestReport::default()
             });
         };
+        remove_stale_usage_temps(&self.dir)?;
         let mut ledger = self.load()?;
         let config = load_config(&self.dir)?;
         let mut report = IngestReport::default();
@@ -1276,6 +1331,40 @@ mod tests {
         );
         assert_eq!(store.purge_profile("sample").unwrap(), 1);
         assert!(store.load().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn ingest_removes_only_stale_atomic_usage_temps() {
+        let (_tmp, store, _) = setup();
+        let requests = store.dir.join("requests");
+        fs::create_dir_all(&requests).unwrap();
+        let stale = [
+            store.dir.join(".summary.json.123.456.0.tmp"),
+            requests.join(".cswitch.123.456.1.tmp"),
+        ];
+        let nonmatching = [
+            store.dir.join(".summary.json.notes.456.0.tmp"),
+            requests.join(".2030-01.jsonl.123.456.tmp"),
+        ];
+        let fresh = [
+            store.dir.join(".cswitch.123.456.2.tmp"),
+            requests.join(".2030-01.jsonl.123.456.2.tmp"),
+        ];
+        let old = SystemTime::now() - Duration::from_secs(16 * 60);
+        for path in stale.iter().chain(&nonmatching) {
+            File::create(path).unwrap().set_modified(old).unwrap();
+        }
+        for path in &fresh {
+            fs::write(path, "another writer").unwrap();
+        }
+        let matching_dir = requests.join(".cswitch.123.456.3.tmp");
+        fs::create_dir(&matching_dir).unwrap();
+
+        store.ingest().unwrap();
+
+        assert!(stale.iter().all(|path| !path.exists()));
+        assert!(nonmatching.iter().chain(&fresh).all(|path| path.is_file()));
+        assert!(matching_dir.is_dir());
     }
 
     #[test]
