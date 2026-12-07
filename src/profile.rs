@@ -1,4 +1,3 @@
-use crate::atomic;
 use crate::skills_sync::{self, SyncAction, SyncOptions, SyncReport};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -6,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
@@ -96,9 +96,70 @@ impl ProfileManager {
         Ok(serde_json::from_str(&content)?)
     }
 
+    fn registry_destination(&self) -> Result<PathBuf> {
+        let mut path = self.registry_path.clone();
+        for _ in 0..40 {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = fs::read_link(&path)?;
+                    path = path
+                        .parent()
+                        .context("Registry path has no parent")?
+                        .join(target);
+                }
+                Ok(_) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("Too many symlinks resolving the registry path")
+    }
+
     fn save_registry(&self, registry: &Registry) -> Result<()> {
         let content = serde_json::to_string_pretty(registry)?;
-        atomic::write(&self.registry_path, content.as_bytes())
+        let destination = self.registry_destination()?;
+        let parent = destination
+            .parent()
+            .context("Registry path has no parent")?;
+        let permissions = match fs::metadata(&destination) {
+            Ok(meta) => Some(meta.permissions()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let mut index = 0;
+        let (temp_path, mut file) = loop {
+            let path = parent.join(format!(
+                ".registry.json.{}.{}.{}.tmp",
+                std::process::id(),
+                stamp,
+                index
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let result = (|| -> Result<()> {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, &destination)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result?;
+        Ok(())
     }
 
     // ── Public API ────────────────────────────────────────────────────────────
@@ -189,12 +250,27 @@ impl ProfileManager {
         if !registry.profiles.contains_key(name) {
             bail!("Profile '{}' not found.", name);
         }
-        let dest = self.profiles_dir.join(name);
+        let dest = self.profile_dir(name);
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
         registry.profiles.remove(name);
-        self.save_registry(&registry)
+        self.save_registry(&registry)?;
+
+        let backup_root = self.base_dir.join("backups/skills");
+        let backup = backup_root.join(name);
+        let lock = skills_sync::skill_lock_path(&backup);
+        for (path, result) in [
+            (&backup, fs::remove_dir_all(&backup)),
+            (&lock, fs::remove_file(&lock)),
+        ] {
+            if let Err(e) = result
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cswitch: warning: could not remove {}: {e}", path.display());
+            }
+        }
+        Ok(())
     }
 
     pub fn get_profile(&self, name: &str) -> Result<Profile> {
@@ -210,11 +286,23 @@ impl ProfileManager {
         self.profiles_dir.join(name)
     }
 
+    fn require_profile_dir(&self, name: &str) -> Result<PathBuf> {
+        let profile_dir = self.profile_dir(name);
+        if !profile_dir.exists() {
+            bail!(
+                "Profile directory for '{}' not found. Re-add it with: cswitch add {}",
+                name,
+                name
+            );
+        }
+        Ok(profile_dir)
+    }
+
     pub fn sync_skills(&self, name: &str, opts: &SyncOptions) -> Result<SyncReport> {
         self.get_profile(name)?;
         skills_sync::sync_skills(
             &self.claude_home.join("skills"),
-            &self.profile_dir(name).join("skills"),
+            &self.require_profile_dir(name)?.join("skills"),
             &self.base_dir.join("backups/skills").join(name),
             opts,
         )
@@ -289,14 +377,7 @@ impl ProfileManager {
     }
 
     fn prepare_launch(&self, name: &str) -> Result<LaunchPreparation> {
-        let profile_dir = self.profile_dir(name);
-        if !profile_dir.exists() {
-            bail!(
-                "Profile directory for '{}' not found. Re-add it with: cswitch add {}",
-                name,
-                name
-            );
-        }
+        let profile_dir = self.require_profile_dir(name)?;
         let mut warnings = Vec::new();
         match self.sync_skills(
             name,
@@ -319,7 +400,16 @@ impl ProfileManager {
                     })
                     .map(|entry| entry.name.as_str())
                     .collect();
-                if let Some(summary) = launch_sync_summary(&changed) {
+                if let Some(summary) = skill_change_summary("synced", &changed) {
+                    eprintln!("{summary}");
+                }
+                let copied: Vec<&str> = report
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.action, SyncAction::Copied { .. }))
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                if let Some(summary) = skill_change_summary("copied", &copied) {
                     eprintln!("{summary}");
                 }
                 if report.has_failures() {
@@ -670,7 +760,7 @@ fn safe_shell_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn launch_sync_summary(changed: &[&str]) -> Option<String> {
+fn skill_change_summary(verb: &str, changed: &[&str]) -> Option<String> {
     if changed.is_empty() {
         return None;
     }
@@ -680,7 +770,7 @@ fn launch_sync_summary(changed: &[&str]) -> Option<String> {
         "skills"
     };
     Some(format!(
-        "cswitch: synced {} {noun} ({})",
+        "cswitch: {verb} {} {noun} ({})",
         changed.len(),
         changed.join(", ")
     ))
@@ -870,7 +960,7 @@ const IDENTITY_KEYS: &[&str] = &[
 ///
 /// `fs::copy` carries the source permission bits across, so `.credentials.json`
 /// keeps its `0600` mode rather than landing world-readable.
-fn copy_dir_all_filtered(src: &Path, dst: &Path, skip_top_level: &[&str]) -> Result<()> {
+pub(crate) fn copy_dir_all_filtered(src: &Path, dst: &Path, skip_top_level: &[&str]) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -985,11 +1075,11 @@ fn sanitize_claude_json(path: &Path) -> Result<()> {
 fn extract_platform_credentials() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        return extract_macos_keychain();
+        extract_macos_keychain()
     }
     #[cfg(target_os = "windows")]
     {
-        return extract_windows_credentials();
+        extract_windows_credentials()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -1292,6 +1382,56 @@ mod tests {
         assert!(loaded.profiles["work"].last_used.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_registry_preserves_symlinks_to_existing_and_missing_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let target = elsewhere.join("real.json");
+        let intermediate = elsewhere.join("registry-link");
+        symlink("../elsewhere/registry-link", &mgr.registry_path).unwrap();
+        symlink("real.json", &intermediate).unwrap();
+
+        let src = make_claude_dir(&tmp.path().join("seed"), "registry@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        mgr.add_profile_from("personal", &src).unwrap();
+
+        assert_eq!(
+            fs::read_link(&mgr.registry_path).unwrap(),
+            Path::new("../elsewhere/registry-link")
+        );
+        assert_eq!(
+            fs::read_link(&intermediate).unwrap(),
+            Path::new("real.json")
+        );
+        let actual: Registry = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert!(actual.profiles.contains_key("work"));
+        assert!(actual.profiles.contains_key("personal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_registry_preserves_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        mgr.save_registry(&Registry::default()).unwrap();
+        fs::set_permissions(&mgr.registry_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        mgr.save_registry(&Registry::default()).unwrap();
+
+        let mode = fs::metadata(&mgr.registry_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     // ── add_profile_from ──────────────────────────────────────────────────────
 
     #[test]
@@ -1448,6 +1588,52 @@ mod tests {
                 .profiles
                 .contains_key("to-delete")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_profile_keeps_registration_when_directory_deletion_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "del@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        let blocked = mgr.profile_dir("work").join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("file"), "protected").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = mgr.remove_profile("work");
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err());
+        assert!(mgr.get_profile("work").is_ok());
+        mgr.remove_profile("work").unwrap();
+        assert!(!mgr.profile_dir("work").exists());
+        assert!(mgr.get_profile("work").is_err());
+    }
+
+    #[test]
+    fn remove_profile_cleans_up_only_its_skill_backups_and_lock() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "del@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        mgr.add_profile_from("work-2", &src).unwrap();
+        let root = mgr.base_dir.join("backups/skills");
+        for name in ["work", "work-2"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("skill"), "saved skill").unwrap();
+            fs::write(root.join(format!(".{name}.lock")), "").unwrap();
+        }
+
+        mgr.remove_profile("work").unwrap();
+
+        assert!(!root.join("work").exists());
+        assert!(!root.join(".work.lock").exists());
+        assert!(root.join("work-2/skill").is_file());
+        assert!(root.join(".work-2.lock").is_file());
     }
 
     #[test]
@@ -2210,6 +2396,28 @@ mod tests {
     }
 
     #[test]
+    fn sync_refuses_to_recreate_a_missing_profile_directory() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let src = make_claude_dir(&tmp.path().join("seed"), "sync@test.com");
+        mgr.add_profile_from("work", &src).unwrap();
+        fs::create_dir_all(mgr.claude_home.join("skills")).unwrap();
+        let profile = mgr.profile_dir("work");
+        fs::remove_dir_all(&profile).unwrap();
+        let opts = SyncOptions {
+            dry_run: false,
+            adopt: Vec::new(),
+        };
+
+        let result = mgr.sync_skills("work", &opts);
+
+        assert!(
+            result.is_err_and(|err| err.to_string().contains("Re-add it with: cswitch add work"))
+        );
+        assert!(!profile.exists());
+    }
+
+    #[test]
     fn sync_requires_a_registered_profile() {
         // A directory alone is not an account that `sync --all` should manage.
         let tmp = TempDir::new().unwrap();
@@ -2225,13 +2433,13 @@ mod tests {
     #[test]
     fn launch_summary_uses_singular_for_one_skill_and_plural_for_more() {
         // A fixed "skills" suffix produces the visible "1 skills" error.
-        assert_eq!(launch_sync_summary(&[]), None);
+        assert_eq!(skill_change_summary("synced", &[]), None);
         assert_eq!(
-            launch_sync_summary(&["x"]),
+            skill_change_summary("synced", &["x"]),
             Some("cswitch: synced 1 skill (x)".to_string())
         );
         assert_eq!(
-            launch_sync_summary(&["x", "y"]),
+            skill_change_summary("synced", &["x", "y"]),
             Some("cswitch: synced 2 skills (x, y)".to_string())
         );
     }
