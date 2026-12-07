@@ -1003,6 +1003,51 @@ mod tests {
     }
 
     #[test]
+    fn ingest_persists_tool_touches_on_same_output_duplicates() {
+        let (tmp, store, projects) = setup();
+        let (root, alpha, _) = configured_projects(&tmp, &store);
+        let path = projects.join("stream.jsonl");
+        let text = streamed_copy(
+            "2030-01-01T12:00:00Z",
+            "req-1",
+            40,
+            &root,
+            json!({"type":"text","text":"synthetic"}),
+            false,
+        );
+        fs::write(&path, text).unwrap();
+        store.ingest().unwrap();
+        let first = store.load().unwrap();
+        assert_eq!(first.requests[0].touch_count, 0);
+
+        let tool = streamed_copy(
+            "2030-01-01T12:00:01Z",
+            "req-1",
+            40,
+            &root,
+            json!({"type":"tool_use","id":"toolu_synthetic_read","name":"Read",
+                "input":{"file_path":alpha.join("src/lib.rs")}}),
+            false,
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(tool.as_bytes())
+            .unwrap();
+        let report = store.ingest().unwrap();
+
+        assert_eq!(report.duplicates, 1);
+        let ledger = store.load().unwrap();
+        assert_eq!(ledger.requests.len(), 1);
+        let row = &ledger.requests[0];
+        assert_eq!(row.output, 40);
+        assert_eq!(row.time, first.requests[0].time);
+        assert_eq!(row.touch_count, 1);
+        assert_eq!(row.touched_projects, ["blue/alpha"]);
+    }
+
+    #[test]
     fn ingest_moves_replaced_rows_between_month_files() {
         let (_tmp, store, projects) = setup();
         let path = projects.join("source.jsonl");
