@@ -1364,13 +1364,19 @@ mod tests {
         for path in &fresh {
             fs::write(path, "another writer").unwrap();
         }
-        let matching_dir = requests.join(".cswitch.123.456.3.tmp");
-        fs::create_dir(&matching_dir).unwrap();
+        #[cfg(unix)]
+        let matching_dir = {
+            let path = requests.join(".cswitch.123.456.3.tmp");
+            fs::create_dir(&path).unwrap();
+            File::open(&path).unwrap().set_modified(old).unwrap();
+            path
+        };
 
         store.ingest().unwrap();
 
         assert!(stale.iter().all(|path| !path.exists()));
         assert!(nonmatching.iter().chain(&fresh).all(|path| path.is_file()));
+        #[cfg(unix)]
         assert!(matching_dir.is_dir());
     }
 
