@@ -405,6 +405,7 @@ fn main() -> Result<()> {
         },
 
         Some(Commands::Remove { name, purge_usage }) => {
+            profile::validate_profile_component(&name)?;
             if purge_usage {
                 manager.get_profile(&name)?;
                 let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
@@ -809,6 +810,7 @@ fn handle_add(
     force: bool,
     include_history: bool,
 ) -> Result<()> {
+    profile::validate_new_profile_name(name)?;
     match detect_current_account() {
         Some(acct) => {
             let email = acct.email.as_deref().unwrap_or("unknown");

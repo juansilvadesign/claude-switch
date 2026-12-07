@@ -3,7 +3,7 @@
 use crate::atomic;
 use crate::gateway::{self, GatewayInput};
 use crate::limits::read_claude_json;
-use crate::profile::{ProfileManager, Tool, shell_quote};
+use crate::profile::{ProfileManager, Tool, shell_quote, valid_profile_name};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -271,13 +271,6 @@ fn remove_manifest(base_dir: &Path, name: &str) -> Result<()> {
     remove_regular_sidecar(&manifest_path(base_dir, name))
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -326,7 +319,7 @@ pub struct SetOutcome {
 }
 
 pub fn precheck_set_key(manager: &ProfileManager, name: &str, replace_helper: bool) -> Result<()> {
-    if !valid_name(name) {
+    if !valid_profile_name(name) {
         bail!("Invalid profile name.");
     }
     if manager.get_profile(name)?.tool != Tool::Claude {
@@ -507,7 +500,7 @@ pub struct ClearOutcome {
 }
 
 pub fn clear_key(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Result<ClearOutcome> {
-    if !valid_name(name) {
+    if !valid_profile_name(name) {
         bail!("Invalid profile name.");
     }
     if manager.get_profile(name)?.tool != Tool::Claude {
@@ -616,7 +609,11 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
 
 pub fn managed_helper_name(command: &str) -> Option<String> {
     let words = shell_words(command)?;
-    if words.len() != 4 || words[1] != "key" || words[2] != "print" || !valid_name(&words[3]) {
+    if words.len() != 4
+        || words[1] != "key"
+        || words[2] != "print"
+        || !valid_profile_name(&words[3])
+    {
         return None;
     }
     let file = Path::new(&words[0]).file_name()?.to_str()?;
@@ -1140,7 +1137,7 @@ pub fn print_key(
     is_terminal: bool,
     output: &mut impl Write,
 ) -> std::result::Result<(), (i32, &'static str)> {
-    if !valid_name(name) {
+    if !valid_profile_name(name) {
         return Err((1, "cswitch: key unavailable"));
     }
     if print_gate(is_terminal, None).is_err() {

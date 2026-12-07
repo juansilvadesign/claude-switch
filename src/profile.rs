@@ -845,6 +845,7 @@ impl ProfileManager {
     /// Copies `~/.claude/` dir, `~/.claude.json` (home root), and on macOS
     /// extracts Keychain credentials into `.credentials.json`.
     pub fn add_profile(&self, name: &str, include_history: bool) -> Result<Profile> {
+        validate_new_profile_name(name)?;
         let home = self
             .claude_home
             .parent()
@@ -860,6 +861,7 @@ impl ProfileManager {
 
     /// Same as `add_profile` but overwrites an existing profile.
     pub fn add_profile_force(&self, name: &str, include_history: bool) -> Result<Profile> {
+        validate_new_profile_name(name)?;
         let home = self
             .claude_home
             .parent()
@@ -901,6 +903,7 @@ impl ProfileManager {
     }
 
     pub fn remove_profile(&self, name: &str) -> Result<()> {
+        validate_profile_component(name)?;
         let mut registry = self.load_registry()?;
         let profile = registry
             .profiles
@@ -933,6 +936,7 @@ impl ProfileManager {
     }
 
     pub fn get_profile(&self, name: &str) -> Result<Profile> {
+        validate_profile_component(name)?;
         let registry = self.load_registry()?;
         registry
             .profiles
@@ -946,6 +950,7 @@ impl ProfileManager {
     }
 
     fn require_profile_dir(&self, name: &str) -> Result<PathBuf> {
+        validate_profile_component(name)?;
         let profile_dir = self.profile_dir(name);
         if !profile_dir.exists() {
             bail!(
@@ -1151,6 +1156,7 @@ impl ProfileManager {
         email_hint: Option<&str>,
         method: LoginMethod,
     ) -> Result<LoginOutcome> {
+        validate_new_profile_name(name)?;
         self.ensure_target_tool(name, Tool::Claude)?;
         let profile_dir = self.profiles_dir.join(name);
         // Never authenticate into a directory we did not just create: a
@@ -1289,7 +1295,7 @@ impl ProfileManager {
     }
 
     pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
-        if !safe_shell_name(name) {
+        if !valid_profile_name(name) {
             bail!("Invalid profile name.");
         }
         self.ensure_target_tool(name, Tool::Codex)?;
@@ -1500,6 +1506,7 @@ impl ProfileManager {
         include_history: bool,
         force: bool,
     ) -> Result<Profile> {
+        validate_new_profile_name(name)?;
         self.ensure_target_tool(name, Tool::Claude)?;
         let src = std::path::absolute(src)?;
         if !src.exists() {
@@ -1564,11 +1571,30 @@ impl ProfileManager {
     }
 }
 
-fn safe_shell_name(name: &str) -> bool {
+pub(crate) fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub(crate) fn validate_new_profile_name(name: &str) -> Result<()> {
+    if !valid_profile_name(name) {
+        bail!("Invalid profile name. Use only ASCII letters, digits, '-' and '_'.");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_profile_component(name: &str) -> Result<()> {
+    use std::path::Component;
+
+    if name.contains(['/', '\\'])
+        || !matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
+        || cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' ']))
+    {
+        bail!("Invalid profile name. Expected a single directory name.");
+    }
+    Ok(())
 }
 
 fn limit_alias_line(line: String) -> String {
@@ -1681,7 +1707,7 @@ fn skill_change_summary(verb: &str, changed: &[&str]) -> Option<String> {
 }
 
 fn shell_word(value: &str) -> String {
-    if safe_shell_name(value) {
+    if valid_profile_name(value) {
         value.to_string()
     } else {
         shell_quote(value)
@@ -1693,7 +1719,7 @@ pub(crate) fn shell_quote(value: &str) -> String {
 }
 
 fn powershell_word(value: &str) -> String {
-    if safe_shell_name(value) {
+    if valid_profile_name(value) {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "''"))
@@ -2433,6 +2459,74 @@ mod tests {
     }
 
     // ── add_profile_from_force ────────────────────────────────────────────────
+
+    #[test]
+    fn profile_names_reject_force_add_traversal_without_touching_target() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("source"), "safe@example.com");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside profile root").unwrap();
+
+        let result = mgr.add_profile_from_force("../../outside", &source);
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside profile root"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!mgr.registry_path.exists());
+        for forbidden in ["../outside", "a/b", "a\\b", "..", ".", "", "/absolute"] {
+            assert!(mgr.add_profile_from(forbidden, &source).is_err());
+        }
+    }
+
+    #[test]
+    fn profile_names_reject_removing_a_traversal_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let outside = mgr.base_dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"keep outside").unwrap();
+        mgr.upsert_profile(Profile {
+            name: "../outside".into(),
+            tool: Tool::Claude,
+            email: None,
+            added: Utc::now(),
+            last_used: None,
+        })
+        .unwrap();
+        let registry = fs::read(&mgr.registry_path).unwrap();
+
+        assert!(mgr.remove_profile("../outside").is_err());
+
+        assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep outside");
+        assert_eq!(fs::read(&mgr.registry_path).unwrap(), registry);
+    }
+
+    #[test]
+    fn profile_names_allow_existing_plain_legacy_components() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let dir = mgr.profile_dir("work.2");
+        fs::create_dir(&dir).unwrap();
+        mgr.upsert_profile(Profile {
+            name: "work.2".into(),
+            tool: Tool::Claude,
+            email: None,
+            added: Utc::now(),
+            last_used: None,
+        })
+        .unwrap();
+
+        assert_eq!(mgr.get_profile("work.2").unwrap().name, "work.2");
+        assert!(mgr.prepare_launch("work.2").is_ok());
+        mgr.remove_profile("work.2").unwrap();
+        assert!(!dir.exists());
+        assert!(mgr.get_profile("work.2").is_err());
+    }
 
     #[test]
     fn force_add_overwrites_existing_profile() {

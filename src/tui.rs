@@ -501,7 +501,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -894,7 +894,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
@@ -977,7 +977,7 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Char(c) if c.is_alphanumeric() || c == '-' || c == '_' => {
+            KeyCode::Char(c) if c.is_ascii_alphanumeric() || c == '-' || c == '_' => {
                 self.input_buffer.push(c);
             }
             _ => {}
