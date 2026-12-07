@@ -2586,6 +2586,66 @@ mod tests {
     }
 
     #[test]
+    fn remove_profile_handles_malformed_manifest_and_non_directory_keys() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("seed"), "saved@example.com");
+        mgr.add_profile_from("malformed", &source).unwrap();
+        mgr.add_profile_from("blocked", &source).unwrap();
+        let keys = mgr.base_dir.join("keys");
+        fs::create_dir(&keys).unwrap();
+        let manifest = keys.join("malformed.gateway");
+        fs::write(&manifest, "not JSON").unwrap();
+        fs::write(keys.join("malformed.key"), "synthetic").unwrap();
+        fs::write(keys.join("neighbor.gateway"), "neighbor").unwrap();
+
+        mgr.remove_profile("malformed").unwrap();
+
+        assert!(!manifest.exists());
+        assert!(!keys.join("malformed.key").exists());
+        assert_eq!(
+            fs::read(keys.join("neighbor.gateway")).unwrap(),
+            b"neighbor"
+        );
+        assert!(!mgr.profile_dir("malformed").exists());
+        assert!(mgr.get_profile("malformed").is_err());
+
+        fs::rename(&keys, mgr.base_dir.join("saved-keys")).unwrap();
+        fs::write(&keys, "occupied").unwrap();
+        mgr.remove_profile("blocked").unwrap();
+
+        assert_eq!(fs::read(&keys).unwrap(), b"occupied");
+        assert!(!mgr.profile_dir("blocked").exists());
+        assert!(mgr.get_profile("blocked").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_profile_handles_a_keys_symlink_without_touching_its_target() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("seed"), "saved@example.com");
+        mgr.add_profile_from("work", &source).unwrap();
+        let external = tmp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("work.gateway"), "keep manifest").unwrap();
+        fs::write(external.join("work.key"), "keep key").unwrap();
+        let keys = mgr.base_dir.join("keys");
+        std::os::unix::fs::symlink(&external, &keys).unwrap();
+
+        mgr.remove_profile("work").unwrap();
+
+        assert_eq!(fs::read_link(&keys).unwrap(), external);
+        assert_eq!(
+            fs::read(external.join("work.gateway")).unwrap(),
+            b"keep manifest"
+        );
+        assert_eq!(fs::read(external.join("work.key")).unwrap(), b"keep key");
+        assert!(!mgr.profile_dir("work").exists());
+        assert!(mgr.get_profile("work").is_err());
+    }
+
+    #[test]
     fn failed_key_deletion_preserves_profile_and_registry() {
         // Known-bad: remove_profile deletes the profile directory before a key removal error.
         let tmp = TempDir::new().unwrap();

@@ -183,10 +183,33 @@ pub fn has_key(manager: &ProfileManager, name: &str) -> bool {
 }
 
 pub fn remove_key(base_dir: &Path, name: &str) -> Result<()> {
-    // Remove sidecars before callers touch the profile directory or registry.
-    let _ = read_manifest(base_dir, name)?;
+    match fs::symlink_metadata(base_dir.join("keys")) {
+        Ok(meta) if !meta.is_dir() => {
+            eprintln!(
+                "cswitch: warning: skipped key cleanup because keys is not a regular directory."
+            );
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     remove_manifest(base_dir, name)?;
     remove_key_file(base_dir, name)
+}
+
+fn remove_regular_sidecar(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => bail!("Key sidecar is not a regular file."),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn check_key_directory(base_dir: &Path) -> Result<()> {
@@ -203,12 +226,7 @@ fn check_key_directory(base_dir: &Path) -> Result<()> {
 
 fn remove_key_file(base_dir: &Path, name: &str) -> Result<()> {
     check_key_directory(base_dir)?;
-    let path = key_path(base_dir, name);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    remove_regular_sidecar(&key_path(base_dir, name))
 }
 
 pub fn manifest_path(base_dir: &Path, name: &str) -> PathBuf {
@@ -250,11 +268,7 @@ fn write_manifest(base_dir: &Path, name: &str, names: &BTreeSet<String>) -> Resu
 
 fn remove_manifest(base_dir: &Path, name: &str) -> Result<()> {
     check_key_directory(base_dir)?;
-    match fs::remove_file(manifest_path(base_dir, name)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    remove_regular_sidecar(&manifest_path(base_dir, name))
 }
 
 fn valid_name(name: &str) -> bool {
