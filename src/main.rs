@@ -682,7 +682,11 @@ fn remove_profile_with_usage(
     force: bool,
     directory: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let profile = manager.get_profile(name)?;
+    profile::validate_profile_component(name)?;
+    let registry = manager.load_registry()?;
+    let Some(profile) = registry.profiles.get(name) else {
+        return manager.remove_interrupted_login(name);
+    };
     if profile.tool == Tool::Antigravity && !force {
         let local = manager
             .agy_farm_health(name)
@@ -734,6 +738,36 @@ mod agy_remove_tests {
         .unwrap();
         fs::create_dir_all(manager.profile_dir("g").join("home/.gemini")).unwrap();
         (tmp, manager)
+    }
+
+    #[test]
+    fn interrupted_login_remove_command_clears_only_marked_profiles() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let manager = ProfileManager::with_base_dir(home.join(".claude-switch")).unwrap();
+        fs::create_dir(home.join("project")).unwrap();
+        fs::write(home.join("project/real"), b"real HOME bytes").unwrap();
+
+        for tool in ["antigravity", "codex"] {
+            let dir = manager.profile_dir(tool);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join(".cswitch-login-stage"),
+                format!("{tool}\n{tool}\n"),
+            )
+            .unwrap();
+            symlink(home.join("project"), dir.join("linked-project")).unwrap();
+
+            remove_profile_with_usage(&manager, tool, false, false, None).unwrap();
+
+            assert!(!dir.exists());
+            assert!(!manager.base_dir.join("registry.json").exists());
+            assert_eq!(
+                fs::read(home.join("project/real")).unwrap(),
+                b"real HOME bytes"
+            );
+            assert_eq!(fs::read_dir(home.join("project")).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -825,7 +859,7 @@ mod agy_remove_tests {
         let registry = manager.base_dir.join("registry.json");
         let original = fs::read(&registry).unwrap();
         let permissions = fs::metadata(&home).unwrap().permissions();
-        fs::set_permissions(&home, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000)).unwrap();
 
         let result = remove_profile_with_usage(&manager, "g", false, false, None);
         fs::set_permissions(&home, permissions).unwrap();

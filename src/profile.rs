@@ -56,6 +56,186 @@ mod stage_b_tests {
         fs::create_dir_all(manager.profile_dir(name)).unwrap();
     }
 
+    #[cfg(unix)]
+    fn interrupted_login_fixture() -> (TempDir, ProfileManager, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("fake-home");
+        fs::create_dir_all(home.join("project/nested")).unwrap();
+        fs::write(home.join("project/nested/data"), b"real project bytes").unwrap();
+        fs::write(home.join(".profile"), b"real dotfile bytes").unwrap();
+        let manager = ProfileManager::with_base_dir(home.join(".claude-switch")).unwrap();
+        (tmp, manager, home)
+    }
+
+    #[cfg(unix)]
+    fn assert_interrupted_login_home_unchanged(home: &Path) {
+        for (entry, bytes) in [
+            ("project/nested/data", b"real project bytes".as_slice()),
+            (".profile", b"real dotfile bytes".as_slice()),
+        ] {
+            assert_eq!(fs::read(home.join(entry)).unwrap(), bytes);
+        }
+        assert_eq!(fs::read_dir(home).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(home.join("project")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(home.join("project/nested")).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    fn interrupted_login_stage(
+        manager: &ProfileManager,
+        home: &Path,
+        name: &str,
+        tool: &Tool,
+    ) -> PathBuf {
+        let dir = manager.profile_dir(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join(LOGIN_STAGE_MARKER),
+            format!("{}\n{name}\n", tool.label()),
+        )
+        .unwrap();
+        fs::write(dir.join("old-local"), b"interrupted data").unwrap();
+        if *tool == Tool::Antigravity {
+            agy::link_farm(home, &dir).unwrap();
+            assert_eq!(
+                fs::read_link(dir.join("home/project")).unwrap(),
+                home.join("project")
+            );
+        } else {
+            std::os::unix::fs::symlink(home.join("project"), dir.join("project")).unwrap();
+            std::os::unix::fs::symlink(home.join(".profile"), dir.join("shared-file")).unwrap();
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_retry_and_removal_preserve_real_home() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let former_lock = manager.try_login_stage_lock("retry").unwrap();
+            let retry = interrupted_login_stage(&manager, &home, "retry", &tool);
+            drop(former_lock);
+
+            let outcome = manager
+                .with_login_stage("retry", tool.clone(), |dir| {
+                    assert_eq!(dir, retry);
+                    assert!(!dir.join("old-local").exists());
+                    assert_eq!(
+                        fs::read_to_string(dir.join(LOGIN_STAGE_MARKER)).unwrap(),
+                        format!("{}\nretry\n", tool.label())
+                    );
+                    assert_interrupted_login_home_unchanged(&home);
+                    register(&manager, "retry", tool.clone(), "fixture@example.com");
+                    Ok(LoginOutcome {
+                        email: Some("fixture@example.com".into()),
+                        same_account_as: Vec::new(),
+                        tool: tool.clone(),
+                    })
+                })
+                .unwrap();
+
+            assert_eq!(outcome.tool, tool);
+            assert!(manager.get_profile("retry").is_ok());
+            assert!(!retry.join(LOGIN_STAGE_MARKER).exists());
+            let former_lock = manager.try_login_stage_lock("remove").unwrap();
+            let remove = interrupted_login_stage(&manager, &home, "remove", &tool);
+            drop(former_lock);
+            let registry = fs::read(&manager.registry_path).unwrap();
+            manager.remove_profile("remove").unwrap();
+            assert!(!remove.exists());
+            assert_eq!(fs::read(&manager.registry_path).unwrap(), registry);
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_refuses_unmarked_registered_or_locked_directories() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let stage = interrupted_login_stage(&manager, &home, "work", &tool);
+            let marker = stage.join(LOGIN_STAGE_MARKER);
+            let before = fs::read(&marker).unwrap();
+
+            let held = manager.try_login_stage_lock("work").unwrap();
+            let retry =
+                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            assert!(retry.unwrap_err().to_string().contains("still in progress"));
+            let remove = manager.remove_profile("work").unwrap_err();
+            assert!(remove.to_string().contains("still in progress"));
+            assert_eq!(fs::read(&marker).unwrap(), before);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            drop(held);
+
+            fs::remove_file(&marker).unwrap();
+            let retry =
+                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            assert!(
+                retry
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No cswitch login marker matched")
+            );
+            let remove = manager.remove_profile("work").unwrap_err();
+            assert!(
+                remove
+                    .to_string()
+                    .contains("No cswitch login marker matched")
+            );
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+
+            fs::write(&marker, &before).unwrap();
+            register(&manager, "work", tool.clone(), "fixture@example.com");
+            let retry =
+                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            assert!(
+                retry
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already exists and holds an account")
+            );
+            let remove = manager.remove_interrupted_login("work").unwrap_err();
+            assert!(remove.to_string().contains("now registered"));
+            assert_eq!(fs::read(&marker).unwrap(), before);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_refuses_a_symlinked_profile_or_marker() {
+        let (_tmp, manager, home) = interrupted_login_fixture();
+        let profile = manager.profile_dir("aliased");
+        std::os::unix::fs::symlink(&home, &profile).unwrap();
+        assert!(manager.remove_profile("aliased").is_err());
+        assert_eq!(fs::read_link(&profile).unwrap(), home);
+
+        let dir = manager.profile_dir("owned");
+        fs::create_dir(&dir).unwrap();
+        let outside_marker = home.join(".claude-switch/elsewhere");
+        fs::write(&outside_marker, b"codex\nowned\n").unwrap();
+        let marker = dir.join(LOGIN_STAGE_MARKER);
+        std::os::unix::fs::symlink(&outside_marker, &marker).unwrap();
+        assert!(manager.remove_profile("owned").is_err());
+        assert_eq!(fs::read_link(&marker).unwrap(), outside_marker);
+        assert_eq!(fs::read(outside_marker).unwrap(), b"codex\nowned\n");
+        assert_interrupted_login_home_unchanged(&home);
+    }
+
     #[test]
     fn legacy_registry_defaults_to_claude() {
         // Known-bad: requiring `tool` breaks registries written before Stage B.
@@ -751,6 +931,8 @@ impl LoginOutcome {
     }
 }
 
+const LOGIN_STAGE_MARKER: &str = ".cswitch-login-stage";
+
 // ── ProfileManager ────────────────────────────────────────────────────────────
 
 pub struct ProfileManager {
@@ -1027,10 +1209,9 @@ impl ProfileManager {
     pub fn remove_profile(&self, name: &str) -> Result<()> {
         validate_profile_component(name)?;
         let mut registry = self.load_registry()?;
-        let profile = registry
-            .profiles
-            .get(name)
-            .context(format!("Profile '{name}' not found."))?;
+        let Some(profile) = registry.profiles.get(name) else {
+            return self.remove_interrupted_login(name);
+        };
         if profile.tool == Tool::Claude {
             remove_key(&self.base_dir, name)?;
         }
@@ -1458,21 +1639,138 @@ impl ProfileManager {
         codex::identity_from_auth(&bytes)
     }
 
-    pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
+    // Keep the lock outside the staged directory so it remains held across
+    // removal and recreation of the profile path.
+    fn try_login_stage_lock(&self, name: &str) -> Result<fs::File> {
+        let locks = self.base_dir.join("login-locks");
+        match fs::create_dir(&locks) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&locks)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Login locks path is not a regular directory.");
+        }
+        let path = locks.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                bail!("Login lock is not a regular file.");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("A login for profile '{name}' is still in progress.")
+            }
+            Err(error) => Err(anyhow::anyhow!(error)),
+        }
+    }
+
+    fn clear_login_stage(&self, name: &str, profile_dir: &Path) -> Result<()> {
+        let metadata = fs::symlink_metadata(profile_dir)
+            .with_context(|| format!("Profile '{name}' not found."))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Profile '{name}' path is not a regular directory.");
+        }
+        let marker = profile_dir.join(LOGIN_STAGE_MARKER);
+        let codex_marker = format!("codex\n{name}\n");
+        let agy_marker = format!("antigravity\n{name}\n");
+        let marked = match fs::symlink_metadata(&marker) {
+            Ok(meta)
+                if meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && [codex_marker.len() as u64, agy_marker.len() as u64]
+                        .contains(&meta.len()) =>
+            {
+                let contents = fs::read(&marker)?;
+                contents == codex_marker.as_bytes() || contents == agy_marker.as_bytes()
+            }
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !marked {
+            bail!(
+                "Profile '{name}' already exists and holds an account or an unmanaged directory. No cswitch login marker matched."
+            );
+        }
+        // Removing the owned directory unlinks farm symlinks without following them.
+        fs::remove_dir_all(profile_dir)
+            .with_context(|| format!("Could not clear interrupted login for '{name}'"))?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_interrupted_login(&self, name: &str) -> Result<()> {
+        if !valid_profile_name(name) {
+            bail!("Profile '{name}' not found.");
+        }
+        let profile_dir = self.profile_dir(name);
+        match fs::symlink_metadata(&profile_dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!("Profile '{name}' not found.")
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = self.try_login_stage_lock(name)?;
+        if self.load_registry()?.profiles.contains_key(name) {
+            bail!("Profile '{name}' is now registered. Retry removal.");
+        }
+        self.clear_login_stage(name, &profile_dir)
+    }
+
+    fn with_login_stage<F>(&self, name: &str, tool: Tool, login: F) -> Result<LoginOutcome>
+    where
+        F: FnOnce(&Path) -> Result<LoginOutcome>,
+    {
         if !valid_profile_name(name) {
             bail!("Invalid profile name.");
         }
-        self.ensure_target_tool(name, Tool::Codex)?;
-        let profile_dir = self.profile_dir(name);
-        let we_created_dir = !profile_dir.exists();
-        if !we_created_dir && profile_dir.read_dir()?.next().is_some() {
+        let _lock = self.try_login_stage_lock(name)?;
+        self.ensure_target_tool(name, tool.clone())?;
+        if self.load_registry()?.profiles.contains_key(name) {
             bail!(
                 "Profile '{name}' already exists and holds an account. Delete it first or pick a different name."
             );
         }
-        fs::create_dir_all(&profile_dir)?;
-        let result = (|| -> Result<LoginOutcome> {
-            self.seed_codex_profile_dir(&profile_dir)?;
+        let profile_dir = self.profile_dir(name);
+        match fs::symlink_metadata(&profile_dir) {
+            Ok(_) => self.clear_login_stage(name, &profile_dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::create_dir(&profile_dir)?;
+        let marker = profile_dir.join(LOGIN_STAGE_MARKER);
+        let result = (|| {
+            let mut record = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&marker)?;
+            record.write_all(format!("{}\n{name}\n", tool.label()).as_bytes())?;
+            drop(record);
+            login(&profile_dir)
+        })();
+        if result.is_ok() {
+            let _ = fs::remove_file(marker);
+        } else {
+            abort_login(&profile_dir, true);
+        }
+        result
+    }
+
+    pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
+        self.with_login_stage(name, Tool::Codex, |profile_dir| {
+            self.seed_codex_profile_dir(profile_dir)?;
             let copied: Vec<&str> = CODEX_SEED_ALLOWLIST
                 .iter()
                 .copied()
@@ -1482,14 +1780,14 @@ impl ProfileManager {
             println!("Opening your browser — sign in to ChatGPT for profile '{name}'.");
             let logged_in = std::process::Command::new("codex")
                 .arg("login")
-                .env("CODEX_HOME", &profile_dir)
+                .env("CODEX_HOME", profile_dir)
                 .status()
                 .context("Failed to launch codex. Is it installed and in your PATH?")?
                 .success();
             let status = if logged_in {
                 std::process::Command::new("codex")
                     .args(["login", "status"])
-                    .env("CODEX_HOME", &profile_dir)
+                    .env("CODEX_HOME", profile_dir)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()
@@ -1524,39 +1822,18 @@ impl ProfileManager {
                 same_account_as,
                 tool: Tool::Codex,
             })
-        })();
-        if result.is_err() {
-            abort_login(&profile_dir, we_created_dir);
-        }
-        result
+        })
     }
 
     pub fn login_agy_profile(&self, name: &str) -> Result<LoginOutcome> {
         agy::ensure_supported(cfg!(unix))?;
-        if !valid_profile_name(name) {
-            bail!("Invalid profile name.");
-        }
-        self.ensure_target_tool(name, Tool::Antigravity)?;
-        let profile_dir = self.profile_dir(name);
-        let we_created_dir = match fs::symlink_metadata(&profile_dir) {
-            Ok(meta) if meta.is_dir() => false,
-            Ok(_) => bail!("Antigravity profile path is not a directory."),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error.into()),
-        };
-        if !we_created_dir && profile_dir.read_dir()?.next().is_some() {
-            bail!(
-                "Profile '{name}' already exists and holds an account. Delete it first or pick a different name."
-            );
-        }
-        fs::create_dir_all(&profile_dir)?;
-        let result = (|| -> Result<LoginOutcome> {
+        self.with_login_stage(name, Tool::Antigravity, |profile_dir| {
             let real_home = self
                 .base_dir
                 .parent()
                 .context("Profile base has no parent")?;
-            agy::link_farm(real_home, &profile_dir)?;
-            let home = agy::profile_home(&profile_dir);
+            agy::link_farm(real_home, profile_dir)?;
+            let home = agy::profile_home(profile_dir);
             agy::seed_gemini(real_home, &home)?;
             let copied: Vec<&str> = agy::AGY_SEED_ALLOWLIST
                 .iter()
@@ -1612,15 +1889,7 @@ impl ProfileManager {
                 same_account_as,
                 tool: Tool::Antigravity,
             })
-        })();
-        if result.is_err() {
-            if we_created_dir {
-                abort_login(&profile_dir, true);
-            } else {
-                agy::cleanup_staged_home(&profile_dir);
-            }
-        }
-        result
+        })
     }
 
     fn seed_codex_profile_dir(&self, profile_dir: &Path) -> Result<bool> {

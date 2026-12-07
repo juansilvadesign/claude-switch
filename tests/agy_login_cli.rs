@@ -256,14 +256,20 @@ exit "$AGY_SIGNIN_EXIT"
         assert_eq!(calls.contains("models|"), case == "token");
     }
 
-    // Known-bad: abort_login(profile_dir, false) leaves a token and farm in an
-    // unregistered directory, so a retry cannot proceed.
+    // A login can clear a marked leftover, then clean up its own fresh stage
+    // if authentication fails, leaving the name available for another retry.
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
     plant_home(&home);
     let profile_dir = home.join(".claude-switch/profiles/g");
-    fs::create_dir_all(&profile_dir).unwrap();
+    fs::create_dir_all(profile_dir.join("home")).unwrap();
+    fs::write(
+        profile_dir.join(".cswitch-login-stage"),
+        b"antigravity\ng\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(home.join("folder"), profile_dir.join("home/folder")).unwrap();
     let call_log = temp.path().join("agy-calls");
     let run = |models_exit: &str| {
         Command::new(env!("CARGO_BIN_EXE_cswitch"))
@@ -287,8 +293,7 @@ exit "$AGY_SIGNIN_EXIT"
     let refused = run("1");
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("models check failed"));
-    assert!(profile_dir.is_dir());
-    assert_eq!(fs::read_dir(&profile_dir).unwrap().count(), 0);
+    assert!(!profile_dir.exists());
     assert!(!home.join(".claude-switch/registry.json").exists());
     assert_eq!(
         fs::read(home.join("plain")).unwrap(),
