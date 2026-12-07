@@ -132,6 +132,8 @@ On Unix, run `cswitch login <name> --tool antigravity` or `cswitch add <name> --
 
 The profile HOME links each top-level entry of your real HOME except `.gemini` and `.claude-switch`. Its `.gemini` is a real, isolated directory. cswitch copies the settings file, both MCP configuration files, the three skills directories, and Antigravity's migration marker from your real `.gemini`; it never copies the source login token or Gemini CLI account files. The marker keeps Antigravity from moving the copied files on its first start in the profile. `cswitch use <name>` updates the links and launches `agy` with the profile HOME. A file that Antigravity creates at the top of that HOME stays in the profile; cswitch leaves local entries alone. A program that rewrites a top-level file by renaming a new one over it replaces the link too. The profile then has its own copy, and the real file no longer changes with it. `cswitch info <name>` lists that copy under `Local:`.
 
+Writes through a link go to the real HOME. For example, `rm -rf ~/proj` inside an Antigravity session deletes real data when `proj` is a linked directory. cswitch changes only `HOME`. Other top-level locations such as `~/Library` and `~/.config` are linked when present, and `XDG_*` locations remain shared.
+
 Local entries exist only in the profile, and removing the profile deletes them. `cswitch remove <name>` lists them and requires `--force`; the TUI lists them before you confirm deletion. Inside an Antigravity session, `~/.claude-switch` is not linked, so `cswitch` cannot see its profiles there. It says so and stops; run `cswitch` from a normal shell. Antigravity profiles are not supported on Windows in this stage.
 
 ## Plan limits
