@@ -243,20 +243,21 @@ mod stage_b_tests {
             drop(held);
 
             fs::remove_file(&marker).unwrap();
-            let retry =
-                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            let retry = manager
+                .with_login_stage("work", tool.clone(), |_| panic!("must not launch"))
+                .unwrap_err()
+                .to_string();
             assert!(
-                retry
-                    .unwrap_err()
-                    .to_string()
-                    .contains("No cswitch login marker matched")
+                retry.contains("already exists") && retry.contains("pick a different name"),
+                "{retry}"
             );
-            let remove = manager.remove_profile("work").unwrap_err();
+            assert!(retry.contains(&stage.display().to_string()), "{retry}");
+            let remove = manager.remove_profile("work").unwrap_err().to_string();
             assert!(
-                remove
-                    .to_string()
-                    .contains("No cswitch login marker matched")
+                remove.contains("not registered") && remove.contains("left alone"),
+                "{remove}"
             );
+            assert!(remove.contains(&stage.display().to_string()), "{remove}");
             assert_eq!(
                 fs::read(stage.join("old-local")).unwrap(),
                 b"interrupted data"
@@ -1744,7 +1745,7 @@ impl ProfileManager {
         }
     }
 
-    fn clear_login_stage(&self, name: &str, profile_dir: &Path) -> Result<()> {
+    fn clear_login_stage(&self, name: &str, profile_dir: &Path) -> Result<bool> {
         let metadata = fs::symlink_metadata(profile_dir)
             .with_context(|| format!("Profile '{name}' not found."))?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -1770,16 +1771,14 @@ impl ProfileManager {
         if !marked {
             if fs::read_dir(profile_dir)?.next().is_none() {
                 fs::remove_dir(profile_dir)?;
-                return Ok(());
+                return Ok(true);
             }
-            bail!(
-                "Profile '{name}' already exists and holds an account or an unmanaged directory. No cswitch login marker matched."
-            );
+            return Ok(false);
         }
         // Removing the owned directory unlinks farm symlinks without following them.
         fs::remove_dir_all(profile_dir)
             .with_context(|| format!("Could not clear interrupted login for '{name}'"))?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn remove_interrupted_login(&self, name: &str) -> Result<()> {
@@ -1798,7 +1797,13 @@ impl ProfileManager {
         if self.load_registry()?.profiles.contains_key(name) {
             bail!("Profile '{name}' is now registered. Retry removal.");
         }
-        self.clear_login_stage(name, &profile_dir)
+        if !self.clear_login_stage(name, &profile_dir)? {
+            bail!(
+                "Profile '{name}' is not registered. {} has no cswitch login marker and was left alone. Delete the directory yourself if you no longer need it.",
+                profile_dir.display()
+            );
+        }
+        Ok(())
     }
 
     fn with_login_stage<F>(&self, name: &str, tool: Tool, login: F) -> Result<LoginOutcome>
@@ -1817,7 +1822,14 @@ impl ProfileManager {
         }
         let profile_dir = self.profile_dir(name);
         match fs::symlink_metadata(&profile_dir) {
-            Ok(_) => self.clear_login_stage(name, &profile_dir)?,
+            Ok(_) => {
+                if !self.clear_login_stage(name, &profile_dir)? {
+                    bail!(
+                        "Profile '{name}' already exists at {} and has no cswitch login marker. Delete the directory yourself if you no longer need it, or pick a different name.",
+                        profile_dir.display()
+                    );
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }

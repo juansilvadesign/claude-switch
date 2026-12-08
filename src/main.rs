@@ -748,6 +748,19 @@ mod agy_remove_tests {
         fs::create_dir(home.join("project")).unwrap();
         fs::write(home.join("project/real"), b"real HOME bytes").unwrap();
 
+        let unmanaged = manager.profile_dir("unmanaged");
+        fs::create_dir(&unmanaged).unwrap();
+        fs::write(unmanaged.join(".keep"), b"unmanaged").unwrap();
+        let error = remove_profile_with_usage(&manager, "unmanaged", false, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not registered") && error.contains("left alone"),
+            "{error}"
+        );
+        assert!(error.contains(&unmanaged.display().to_string()), "{error}");
+        assert_eq!(fs::read(unmanaged.join(".keep")).unwrap(), b"unmanaged");
+
         for tool in ["antigravity", "codex"] {
             let dir = manager.profile_dir(tool);
             fs::create_dir(&dir).unwrap();
