@@ -154,6 +154,74 @@ mod stage_b_tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_login_accepts_empty_unmarked_directories() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            fs::create_dir(manager.profile_dir("retry")).unwrap();
+
+            let outcome = manager
+                .with_login_stage("retry", tool.clone(), |dir| {
+                    let entries: Vec<_> = fs::read_dir(dir)?
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    assert_eq!(entries, [LOGIN_STAGE_MARKER]);
+                    register(&manager, "retry", tool.clone(), "fixture@example.com");
+                    Ok(LoginOutcome {
+                        email: None,
+                        same_account_as: Vec::new(),
+                        tool: tool.clone(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(outcome.tool, tool);
+
+            let empty = manager.profile_dir("remove");
+            fs::create_dir(&empty).unwrap();
+            let original = fs::read(&manager.registry_path).unwrap();
+            manager.remove_profile("remove").unwrap();
+
+            assert!(!empty.exists());
+            assert_eq!(fs::read(&manager.registry_path).unwrap(), original);
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_preserves_unmarked_hidden_entries_and_symlinks() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let target = home.join("project");
+            for (name, linked) in [("hidden", false), ("linked", true)] {
+                let dir = manager.profile_dir(name);
+                fs::create_dir(&dir).unwrap();
+                let entry = dir.join(".keep");
+                if linked {
+                    std::os::unix::fs::symlink(&target, &entry).unwrap();
+                } else {
+                    fs::write(&entry, b"keep me").unwrap();
+                }
+
+                assert!(
+                    manager
+                        .with_login_stage(name, tool.clone(), |_| panic!("must not launch"))
+                        .is_err()
+                );
+                assert!(manager.remove_profile(name).is_err());
+
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                if linked {
+                    assert_eq!(fs::read_link(&entry).unwrap(), target);
+                } else {
+                    assert_eq!(fs::read(&entry).unwrap(), b"keep me");
+                }
+                assert_interrupted_login_home_unchanged(&home);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn interrupted_login_refuses_unmarked_registered_or_locked_directories() {
         for tool in [Tool::Antigravity, Tool::Codex] {
             let (_tmp, manager, home) = interrupted_login_fixture();
@@ -1700,6 +1768,10 @@ impl ProfileManager {
             Err(error) => return Err(error.into()),
         };
         if !marked {
+            if fs::read_dir(profile_dir)?.next().is_none() {
+                fs::remove_dir(profile_dir)?;
+                return Ok(());
+            }
             bail!(
                 "Profile '{name}' already exists and holds an account or an unmanaged directory. No cswitch login marker matched."
             );
