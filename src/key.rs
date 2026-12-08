@@ -1198,7 +1198,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
             if !owns_statusline_with_executable(current, executable) {
                 bail!("{name} has a foreign status line; nothing was removed");
             }
-            object.remove("statusLine");
+            object.shift_remove("statusLine");
             Ok(Merge {
                 json,
                 changed: true,
@@ -1223,7 +1223,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                 check_foreign_env_credentials(object, owned, replace_env_credentials)?;
             if let Some(env) = object.get_mut("env").and_then(Value::as_object_mut) {
                 for name in foreign_credentials {
-                    env.remove(&name);
+                    env.shift_remove(&name);
                 }
             }
             // Every key set makes one settings edit and backup, including a piped key rotation.
@@ -1250,15 +1250,15 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                 match gateway {
                     GatewayEdit::Keep => unreachable!(),
                     GatewayEdit::Remove => {
-                        env.remove("ANTHROPIC_BASE_URL");
+                        env.shift_remove("ANTHROPIC_BASE_URL");
                         for name in owned {
-                            env.remove(name);
+                            env.shift_remove(name);
                         }
                     }
                     GatewayEdit::Set(settings) => {
-                        env.remove("ANTHROPIC_BASE_URL");
+                        env.shift_remove("ANTHROPIC_BASE_URL");
                         for name in owned {
-                            env.remove(name);
+                            env.shift_remove(name);
                         }
                         for (name, value) in settings {
                             if before.contains_key(name)
@@ -1274,7 +1274,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                 changed |= *env != before;
                 if env.is_empty() {
                     changed = true;
-                    object.remove("env");
+                    object.shift_remove("env");
                 }
             } else if let Some(env) = object.get_mut("env") {
                 let env = env
@@ -1284,7 +1284,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                     !owned.contains(name) || !env_entry_contains_credentials(name, value)
                 });
                 if env.is_empty() {
-                    object.remove("env");
+                    object.shift_remove("env");
                 }
             }
             Ok(Merge {
@@ -1297,19 +1297,19 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
         }
         Edit::Clear { owned } => {
             if managed.as_deref() == Some(name) {
-                object.remove("apiKeyHelper");
+                object.shift_remove("apiKeyHelper");
                 let mut removed_gateway_count = 0;
                 if let Some(env) = object.get_mut("env") {
                     let env = env
                         .as_object_mut()
                         .ok_or_else(|| anyhow::anyhow!("settings.json env is not an object."))?;
                     removed_gateway_count +=
-                        usize::from(env.remove("ANTHROPIC_BASE_URL").is_some());
+                        usize::from(env.shift_remove("ANTHROPIC_BASE_URL").is_some());
                     for entry in owned {
-                        removed_gateway_count += usize::from(env.remove(entry).is_some());
+                        removed_gateway_count += usize::from(env.shift_remove(entry).is_some());
                     }
                     if env.is_empty() {
-                        object.remove("env");
+                        object.shift_remove("env");
                     }
                 }
                 Ok(Merge {
@@ -1326,10 +1326,10 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                         .as_object_mut()
                         .ok_or_else(|| anyhow::anyhow!("settings.json env is not an object."))?;
                     for entry in owned {
-                        removed_gateway_count += usize::from(env.remove(entry).is_some());
+                        removed_gateway_count += usize::from(env.shift_remove(entry).is_some());
                     }
                     if env.is_empty() {
-                        object.remove("env");
+                        object.shift_remove("env");
                     }
                 }
                 Ok(Merge {
@@ -1489,19 +1489,19 @@ pub fn strip_copied_helper(path: &Path, base_dir: &Path) -> Result<()> {
         .and_then(Value::as_str)
         .and_then(managed_helper_name)
     {
-        object.remove("apiKeyHelper");
+        object.shift_remove("apiKeyHelper");
         if object.get("env").is_some_and(|value| !value.is_object()) {
             bail!("Copied settings.json env is not an object.");
         }
         if let Some(env) = object.get_mut("env").and_then(Value::as_object_mut) {
-            env.remove("ANTHROPIC_BASE_URL");
+            env.shift_remove("ANTHROPIC_BASE_URL");
             if let Some(names) = read_manifest(base_dir, &source_name).ok().flatten() {
                 for name in names {
-                    env.remove(&name);
+                    env.shift_remove(&name);
                 }
             }
             if env.is_empty() {
-                object.remove("env");
+                object.shift_remove("env");
             }
         }
         let output = serde_json::to_vec_pretty(&json)?;

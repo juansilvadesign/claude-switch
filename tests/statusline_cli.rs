@@ -141,6 +141,52 @@ fn statusline_install_writes_the_path_visible_symlink() {
 }
 
 #[test]
+fn statusline_install_and_uninstall_preserve_settings_key_order() {
+    let home = TempDir::new().unwrap();
+    let profile = register(home.path(), "work");
+    let settings = profile.join("settings.json");
+    let expected = r#"{
+  "zebra": {
+    "z": false,
+    "a": true
+  },
+  "middle": 2,
+  "alpha": [
+    1,
+    2
+  ]
+}"#;
+    let original = expected.replacen(
+        r#"  "middle": 2,"#,
+        r#"  "statusLine": {
+    "type": "command",
+    "command": "cswitch statusline"
+  },
+  "middle": 2,"#,
+        1,
+    );
+    fs::write(&settings, original).unwrap();
+
+    let install = run(
+        home.path(),
+        &["statusline", "--install", "work", "--no-refresh"],
+    );
+    assert!(install.status.success(), "{install:?}");
+    let installed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let keys: Vec<_> = installed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["zebra", "statusLine", "middle", "alpha"]);
+    let uninstall = run(home.path(), &["statusline", "--uninstall", "work"]);
+    assert!(uninstall.status.success(), "{uninstall:?}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), expected);
+}
+
+#[test]
 fn foreign_statusline_refusal_exits_one_without_a_write() {
     // Known-bad: install or uninstall reports a refusal but exits zero.
     let home = TempDir::new().unwrap();
