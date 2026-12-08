@@ -110,6 +110,36 @@ fn built_binary_installs_and_uninstalls_only_named_profile() {
     assert!(!home.path().join(".claude/settings.json").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn statusline_install_writes_the_path_visible_symlink() {
+    let home = TempDir::new().unwrap();
+    let profile = register(home.path(), "work");
+    let cellar = home.path().join("cellar/1.0/bin");
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&cellar).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let versioned = cellar.join("cswitch");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cswitch"), &versioned).unwrap();
+    let visible = bin.join("cswitch");
+    std::os::unix::fs::symlink(&versioned, &visible).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+
+    let output = command(home.path())
+        .args(["statusline", "--install", "work"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("settings.json")).unwrap()).unwrap();
+    let installed = settings["statusLine"]["command"].as_str().unwrap();
+    let escaped = visible.to_string_lossy().replace('\'', "'\\''");
+    assert_eq!(installed, format!("'{escaped}' statusline"));
+}
+
 #[test]
 fn foreign_statusline_refusal_exits_one_without_a_write() {
     // Known-bad: install or uninstall reports a refusal but exits zero.

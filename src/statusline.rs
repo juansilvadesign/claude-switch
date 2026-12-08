@@ -4,7 +4,7 @@ use crate::key;
 use crate::limits::{self, Limits, Snapshot, read_claude_json_once};
 use crate::profile::{self, ProfileManager, Tool};
 use crate::usage::{attribute, billing, chats, metrics, rates};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
 use serde_json::Value;
 use std::fs;
@@ -91,7 +91,7 @@ pub fn manage(
     executable: &Path,
     now: DateTime<Utc>,
 ) -> Result<(String, bool)> {
-    let executable = fs::canonicalize(executable).context("Cannot resolve cswitch executable")?;
+    let executable = crate::exe::path_visible(executable);
     let command = match action {
         Action::Install { no_refresh, .. } => Some(format!(
             "{} statusline{}",
@@ -1867,8 +1867,8 @@ mod tests {
     }
 
     #[test]
-    fn install_quotes_and_canonicalizes_executable_path() {
-        // Known-bads: the command stores an unquoted path or the path as supplied.
+    fn install_quotes_and_keeps_the_supplied_fallback_path() {
+        // The fallback must retain its path spelling while quoting shell characters.
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         register(home, &[("work", Tool::Claude)]);
@@ -1901,32 +1901,10 @@ mod tests {
         assert_eq!(
             words,
             vec![
-                fs::canonicalize(&executable)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                noncanonical.to_string_lossy().into_owned(),
                 "statusline".to_string()
             ]
         );
-        #[cfg(unix)]
-        {
-            let link = home.join("tool-link");
-            std::os::unix::fs::symlink(&executable, &link).unwrap();
-            let (out, failed) = manage(
-                &manager,
-                Some("work"),
-                false,
-                Action::Install {
-                    no_refresh: false,
-                    force: false,
-                },
-                &link,
-                now(),
-            )
-            .unwrap();
-            assert_eq!(out, "work: already installed\n");
-            assert!(!failed);
-        }
     }
 
     #[test]
