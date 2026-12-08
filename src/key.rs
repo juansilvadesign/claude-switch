@@ -2533,6 +2533,59 @@ mod tests {
     }
 
     #[test]
+    fn clearing_key_preserves_top_level_and_env_key_order() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let gateway = parse_gateway_input(r#"{"ANTHROPIC_BASE_URL":"https://gateway.example.com","ANTHROPIC_MODEL":"vendor/claude-model"}"#).unwrap();
+        set_key_with_gateway(
+            &manager,
+            "n",
+            "TESTKEY",
+            &executable,
+            false,
+            false,
+            &gateway,
+            false,
+            now(),
+        )
+        .unwrap();
+        let managed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let reordered = json!({
+            "zebra": true,
+            "apiKeyHelper": managed["apiKeyHelper"],
+            "middle": 1,
+            "env": {
+                "Z_KEEP": "z",
+                "ANTHROPIC_BASE_URL": managed["env"]["ANTHROPIC_BASE_URL"],
+                "M_KEEP": "m",
+                "ANTHROPIC_MODEL": managed["env"]["ANTHROPIC_MODEL"],
+                "B_KEEP": "b",
+                "A_KEEP": "a",
+            },
+            "alpha": false,
+        });
+        fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+
+        clear_key(&manager, "n", now()).unwrap();
+
+        let cleared: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let top = cleared
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let env = cleared["env"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(top, ["zebra", "middle", "env", "alpha"]);
+        assert_eq!(env, ["Z_KEEP", "M_KEEP", "B_KEEP", "A_KEEP"]);
+    }
+
+    #[test]
     fn t2_clear_without_helper_removes_only_manifest_names() {
         // Known-bad: skipping the no-helper manifest branch leaves cswitch-owned gateway values behind.
         let (_tmp, manager, _) = manager_with_profile();
