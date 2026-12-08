@@ -250,8 +250,9 @@ fn fallback_rates_reach_usage_verify_and_cached_views() {
     fs::write(
         project.join("unknown.jsonl"),
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             request("unknown", "vendor/unknown", 1_000, None),
+            request("newline", "evil\nmodel", 1_000, None),
             request("fast", "claude-fable-5-2", 1_000, Some("fast")),
         ),
     )
@@ -271,7 +272,21 @@ fn fallback_rates_reach_usage_verify_and_cached_views() {
         .collect::<Vec<_>>();
     assert_eq!(
         hints,
-        ["Missing model rates in rates.json for vendor/unknown. Add model cards or aliases there."]
+        [
+            r"Missing model rates in rates.json for evil\nmodel, vendor/unknown. Add model cards or aliases there."
+        ]
     );
+
+    let explain = output(&["usage", "--explain", "unknown"]);
+    assert!(explain.contains("(1 requests)"), "{explain}");
+    assert!(!explain.contains("Missing model rates"), "{explain}");
+
+    let unattributed = output(&["usage", "--unattributed"]);
+    assert!(unattributed.contains("work unknown:"), "{unattributed}");
+    assert!(
+        !unattributed.contains("Missing model rates"),
+        "{unattributed}"
+    );
+
     assert_eq!(fs::read(path).unwrap(), original);
 }
