@@ -84,7 +84,7 @@ fn model(
 
 pub fn seed() -> Rates {
     Rates {
-        source: "Anthropic first-party list prices, https://platform.claude.com/docs/en/about-claude/pricing (read 2026-10-10)".into(),
+        source: "Anthropic first-party list prices, https://platform.claude.com/docs/en/about-claude/pricing (read 2026-10-10; claude-fable-5-2 read 2026-12-07)".into(),
         unit: "USD per million tokens".into(),
         aliases: BTreeMap::new(),
         models: BTreeMap::from([
@@ -95,6 +95,7 @@ pub fn seed() -> Rates {
             ("claude-haiku-4-5-20251001".into(), model(1.0, 5.0, 1.25, 2.0, 0.1)),
             ("claude-sonnet-5-5".into(), model(2.0, 10.0, 2.5, 4.0, 0.1)),
             ("claude-fable-5-1".into(), model(10.0, 50.0, 12.5, 20.0, 0.25)),
+            ("claude-fable-5-2".into(), model(8.0, 40.0, 10.0, 16.0, 0.2)),
             ("claude-haiku-5-5".into(), ModelRate {
                 long_prompt: Some(LongPrompt {
                     over_tokens: 100_000,
@@ -256,7 +257,7 @@ mod tests {
         let rates = seed();
         assert_eq!(
             rates.source,
-            "Anthropic first-party list prices, https://platform.claude.com/docs/en/about-claude/pricing (read 2026-10-10)"
+            "Anthropic first-party list prices, https://platform.claude.com/docs/en/about-claude/pricing (read 2026-10-10; claude-fable-5-2 read 2026-12-07)"
         );
         let values = |price: &Price| {
             [
@@ -284,6 +285,11 @@ mod tests {
         assert_eq!(values(&fable.standard), [10.0, 50.0, 12.5, 20.0, 0.25]);
         assert_eq!(total(&fable.standard), 92.75);
         assert!(fable.fast.is_none() && fable.long_prompt.is_none());
+        let fable_52 = &rates.models["claude-fable-5-2"];
+        assert_eq!(values(&fable_52.standard), [8.0, 40.0, 10.0, 16.0, 0.2]);
+        assert_eq!(total(&fable_52.standard), 74.2);
+        assert!(fable_52.fast.is_none() && fable_52.long_prompt.is_none());
+        assert!(cost(&request("claude-fable-5-2", Some("fast")), &rates).is_none());
     }
 
     #[test]
