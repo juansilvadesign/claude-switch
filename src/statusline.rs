@@ -22,6 +22,7 @@ pub struct DiskData {
     snapshot: Option<Snapshot>,
     headroom: Option<Headroom>,
     hourly: Option<metrics::Hourly>,
+    hourly_freshness: Option<DateTime<Utc>>,
     chats: Option<chats::Chats>,
     settings: Option<(rates::Rates, billing::Billing)>,
 }
@@ -178,11 +179,18 @@ pub fn command_line(no_refresh: bool) -> CommandOutput {
             &usage_dir,
             no_refresh,
             now,
-            disk.hourly.as_ref().map(|hourly| hourly.generated_at),
+            disk.hourly_freshness(),
             disk.chats.is_some(),
         )
     });
     CommandOutput { line, refresh_dir }
+}
+
+impl DiskData {
+    fn hourly_freshness(&self) -> Option<DateTime<Utc>> {
+        self.hourly_freshness
+            .or_else(|| self.hourly.as_ref().map(|hourly| hourly.generated_at))
+    }
 }
 
 fn refresh_dir(
@@ -358,7 +366,7 @@ pub fn read_disk(
     };
     let hourly = ledger_account
         .as_ref()
-        .and_then(|_| metrics::read(usage_dir));
+        .and_then(|_| metrics::read_stored(usage_dir));
     let chats = hourly.as_ref().and_then(|hourly| {
         chats::read(usage_dir).filter(|chats| chats.generated_at == hourly.generated_at)
     });
@@ -392,6 +400,9 @@ pub fn read_disk(
         per_token,
         snapshot,
         headroom,
+        hourly_freshness: hourly
+            .as_ref()
+            .map(|hourly| metrics::freshness(usage_dir, hourly.generated_at)),
         hourly,
         chats,
         settings,
@@ -706,7 +717,7 @@ fn money_segments(
         };
         TodayText {
             base: format!("today {cell}"),
-            age: age_suffix(now, hourly.generated_at),
+            age: disk.hourly_freshness().and_then(|at| age_suffix(now, at)),
         }
     });
     (chat, today)
@@ -916,6 +927,7 @@ mod tests {
             snapshot: None,
             headroom: None,
             hourly: None,
+            hourly_freshness: None,
             chats: None,
             settings: None,
         }

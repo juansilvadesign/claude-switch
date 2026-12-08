@@ -210,8 +210,24 @@ pub(crate) fn refresh_summary(store: &Store, ledger: &Ledger) -> Result<Vec<Repo
     let rows = make_rows(ledger, &config, &labels, &rates);
     write_summary(store, &rows)?;
     let now = Utc::now();
-    super::metrics::write(&store.dir, ledger, now)?;
-    super::chats::write(&store.dir, ledger, &config, &labels, now)?;
+    let hourly = super::metrics::rollup(ledger, now);
+    let chats = super::chats::rollup(ledger, &config, &labels, now);
+    let old_hourly = super::metrics::read_stored(&store.dir);
+    let old_chats = super::chats::read(&store.dir);
+    let hourly_changed = old_hourly
+        .as_ref()
+        .is_none_or(|old| old.rows != hourly.rows);
+    let chats_changed = old_chats
+        .as_ref()
+        .is_none_or(|old| old.rows != chats.rows || old.projects != chats.projects);
+    let stamps_match = old_hourly
+        .as_ref()
+        .zip(old_chats.as_ref())
+        .is_some_and(|(hourly, chats)| hourly.generated_at == chats.generated_at);
+    if hourly_changed || chats_changed || !stamps_match {
+        super::metrics::save(&store.dir, &hourly)?;
+        super::chats::save(&store.dir, &chats)?;
+    }
     Ok(rows)
 }
 
