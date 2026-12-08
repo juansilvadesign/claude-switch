@@ -3033,6 +3033,86 @@ mod billing_view_tests {
         assert!(!usage.join(".lock").exists());
     }
     #[test]
+    fn read_only_views_use_cursor_freshness_without_modifying_usage_files() {
+        let tmp = TempDir::new().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 8, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            r#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now - chrono::Duration::hours(25),
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::hours(1),
+                model: "claude-opus-5".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        let path = usage.join("hourly.json");
+        let bytes = serde_json::to_vec(&hourly).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let cursors = usage.join("cursors.json");
+        fs::write(&cursors, b"{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cursors)
+            .unwrap()
+            .set_modified((now - chrono::Duration::minutes(1)).into())
+            .unwrap();
+        let paths = [&path, &cursors];
+        let state = || {
+            paths.map(|file| {
+                (
+                    fs::read(file).unwrap(),
+                    fs::metadata(file).unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = state();
+
+        let info = info_output(&manager, "p", now).unwrap();
+        assert!(info.contains("Usage (ledger as of seconds ago)"), "{info}");
+        assert!(!info.contains("usage figures are over 24 h old"), "{info}");
+        let list = list_output(&manager, now).unwrap();
+        assert!(list.contains("$5.00"), "{list}");
+        assert!(!list.contains("usage figures as of"), "{list}");
+        assert_eq!(state(), before);
+        assert!(!usage.join("rates.json").exists());
+        assert!(!usage.join("billing.json").exists());
+        assert!(!usage.join(".lock").exists());
+    }
+    #[test]
     fn malformed_settings_name_the_file_in_list_and_info() {
         // Known-bad: list silently showing dashes, and info blaming billing.json for broken rates.json.
         let tmp = TempDir::new().unwrap();
