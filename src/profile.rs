@@ -286,6 +286,29 @@ mod stage_b_tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_login_refuses_a_marker_for_another_profile_name() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let stage = interrupted_login_stage(&manager, &home, "work", &tool);
+            let marker = stage.join(LOGIN_STAGE_MARKER);
+            let contents = format!("{}\nwrok\n", tool.label());
+            fs::write(&marker, &contents).unwrap();
+
+            let login = manager.with_login_stage("work", tool, |_| panic!("must not launch"));
+            assert!(login.is_err());
+            assert!(manager.remove_profile("work").is_err());
+
+            assert_eq!(fs::read_to_string(marker).unwrap(), contents);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn interrupted_login_refuses_a_symlinked_profile_or_marker() {
         let (_tmp, manager, home) = interrupted_login_fixture();
         let profile = manager.profile_dir("aliased");
