@@ -84,7 +84,7 @@ cswitch
 | `cswitch add <name> --tool codex` | Same Codex login, without a Copy option |
 | `cswitch login <name> --tool antigravity` | Log in through Antigravity's own sign-in (Unix) |
 | `cswitch add <name> --tool agy` | Same Antigravity login; `agy` is an alias for `antigravity` |
-| `cswitch key set <name> [--replace-helper]` | Read a hidden key, then optionally configure an Anthropic-compatible gateway |
+| `cswitch key set <name> [--replace-helper] [--replace-env-credentials]` | Read a hidden key, then optionally configure an Anthropic-compatible gateway |
 | `cswitch key clear <name>` | Remove the saved key and its managed gateway settings |
 | `cswitch gateway list` | Show saved gateway URLs and setting names, without values |
 | `cswitch gateway forget <url>` | Forget defaults for a gateway without editing any profile |
@@ -116,7 +116,9 @@ On a terminal, `key set` then asks for a gateway base URL or the provider's sett
 
 `ANTHROPIC_AUTH_TOKEN` and other credential fields in pasted JSON are ignored and reported by name. The key comes only from the first prompt. The key is stored outside the profile at `~/.claude-switch/keys/<name>.key` (`0700` directory, `0600` file on Unix); it never enters `settings.json`. The profile's `settings.json` holds the `apiKeyHelper` command, base URL and safe gateway settings. Saved defaults live in the private `~/.claude-switch/gateways.json`; `cswitch gateway list` shows only URLs and setting names, and `cswitch gateway forget <url>` removes an entry without changing profiles.
 
-The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`.
+The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`. If the profile already has credentials in `settings.json` under `env`, remove them first or pass `--replace-env-credentials` to remove them as part of the same key setup. Settings backups omit recognized credential entries.
+
+The helper command uses POSIX shell quoting because Claude Code invokes it through a shell. On Windows, cswitch keeps the original path spelling (for example, `C:\Tools\cswitch.exe` with POSIX quoting). Windows helper execution is unverified.
 
 `key print` is a hidden command used only by Claude Code's helper. It refuses to print to a terminal and refuses an exposed key file on Unix. `cswitch info` and the TUI show the active authentication source; API-billed rows in `cswitch list` show `api` instead of plan limits.
 
@@ -130,9 +132,11 @@ Codex profiles cannot be copied or refreshed from a Claude session. Claude API k
 
 ## Antigravity profiles
 
-On Unix, run `cswitch login <name> --tool antigravity` or `cswitch add <name> --tool agy`, or choose `[g]` in the TUI Add menu. Sign in through the launched `agy` session, then exit it. cswitch checks the new profile's token file and runs `agy models` before registering the profile. This login needs `agy` to keep its sign-in in a file under the profile's `.gemini`, as measured on Linux under WSL. Each profile has its own `HOME` at `~/.claude-switch/profiles/<name>/home/`, so separate Google accounts can run in parallel.
+On Unix, run `cswitch login <name> --tool antigravity` or `cswitch add <name> --tool agy`, or choose `[g]` in the TUI Add menu. Sign in through the launched `agy` session, then exit it. cswitch checks the new profile's token file and runs `agy models` before registering the profile. This login needs `agy` to keep its sign-in in a file under the profile's `.gemini`, as measured on Linux under WSL. Whether the macOS build stores its sign-in in Keychain outside the profile HOME is still unverified. Each profile has its own `HOME` at `~/.claude-switch/profiles/<name>/home/`, so separate Google accounts can run in parallel.
 
 The profile HOME links each top-level entry of your real HOME except `.gemini` and `.claude-switch`. Its `.gemini` is a real, isolated directory. cswitch copies the settings file, both MCP configuration files, the three skills directories, and Antigravity's migration marker from your real `.gemini`; it never copies the source login token or Gemini CLI account files. The marker keeps Antigravity from moving the copied files on its first start in the profile. `cswitch use <name>` updates the links and launches `agy` with the profile HOME. A file that Antigravity creates at the top of that HOME stays in the profile; cswitch leaves local entries alone. A program that rewrites a top-level file by renaming a new one over it replaces the link too. The profile then has its own copy, and the real file no longer changes with it. `cswitch info <name>` lists that copy under `Local:`.
+
+Writes through a link go to the real HOME. For example, `rm -rf ~/proj` inside an Antigravity session deletes real data when `proj` is a linked directory. cswitch changes only `HOME`. Other top-level locations such as `~/Library` and `~/.config` are linked when present, and `XDG_*` locations remain shared.
 
 Local entries exist only in the profile, and removing the profile deletes them. `cswitch remove <name>` lists them and requires `--force`; the TUI lists them before you confirm deletion. Inside an Antigravity session, `~/.claude-switch` is not linked, so `cswitch` cannot see its profiles there. It says so and stops; run `cswitch` from a normal shell. Antigravity profiles are not supported on Windows in this stage.
 
@@ -167,7 +171,7 @@ Install writes only the profile's `settings.json` key `"statusLine": { "type": "
 
 ## Token usage
 
-`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. It stores token counters, model IDs, timestamps, session titles, and project signals; it does not store prompts or tool inputs. `hourly.json` holds hourly totals, and `chats.json` holds per-session totals and one project signal per session. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
+`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. Ledger rows and session records store token counters, model IDs, timestamps, project signals, absolute working directories (`cwd`), transcript file paths, and session titles up to 200 characters. Prompts and tool inputs are never stored. `hourly.json` holds hourly totals, and `chats.json` holds per-session totals and one project signal per session. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
 
 ```bash
 cswitch usage --since 30d --by project
@@ -305,7 +309,7 @@ A profile is a copy of your **config directory**. That boundary decides everythi
 | | Carries over |
 |---|---|
 | Settings (`settings.json`) | Yes |
-| **User-level** skills — `~/.claude/skills/` | Yes, linked one by one |
+| **User-level** skills — `~/.claude/skills/` | Yes, linked one by one, with a copy fallback on Windows |
 | Project trust and onboarding state | Yes |
 | MCP server **definitions** | Yes |
 | **Project-level** skills — `<your-repo>/.claude/skills/` | **No** — they belong to the repo, not the config directory |
@@ -316,9 +320,9 @@ Each user-level skill in `~/.claude/skills/` is linked through its source entry.
 
 ## Skills sync
 
-`~/.claude/skills/` is the read-only source for shared user-level skills. `cswitch sync --all` adds an absolute link for each eligible skill in each registered profile. Run `cswitch sync personal --dry-run` to preview changes. `cswitch use personal` also syncs before launching Claude; sync errors produce a warning and do not stop the launch. Arguments after the profile name, including `--resume`, `-p`, `--model`, `--help`, and `--`, pass through to Claude.
+`~/.claude/skills/` is the read-only source for shared user-level skills. `cswitch sync --all` adds an absolute link for each eligible skill in each registered profile. Run `cswitch sync personal --dry-run` to preview changes. `cswitch use personal` also syncs before launching Claude; sync errors produce a warning and do not stop the launch. Arguments after the profile name pass through to Claude. If the first argument after the name is `--`, cswitch consumes that separator and forwards every argument that follows it.
 
-Sync skips dotfiles and `synced/`. Each profile keeps its own `skills/synced/`; sync never reads or changes it. Existing links to the matching source entry stay in place. Links elsewhere stay in place and are reported as foreign. A real file or directory whose full tree is byte-identical to the source is moved to `~/.claude-switch/backups/skills/<profile>/<skill>-<UTC timestamp>` and replaced with a link. A differing copy is reported as diverged and kept; `cswitch sync personal --adopt <skill>` backs it up and links the source instead. Profile-only entries are kept, except dangling links into the source directory, which are removed when that source directory exists. A missing source directory causes no changes.
+Sync skips dotfiles and `synced/`. Each profile keeps its own `skills/synced/`; sync never reads or changes it. Existing links to the matching source entry stay in place. Links elsewhere stay in place and are reported as foreign. A real file or directory whose full tree is byte-identical to the source is moved to `~/.claude-switch/backups/skills/<profile>/<skill>-<UTC timestamp>` and replaced with a link. A differing copy is reported as diverged and kept; `cswitch sync personal --adopt <skill>` backs it up and links the source instead. Profile-only entries are kept, except dangling links into the source directory, which are removed when that source directory exists. A missing source directory causes no changes. On Windows, when cswitch cannot create a link, it can copy the skill instead. Existing identical copies stay in place until linking becomes available. If the source later changes, the copy is reported as diverged and remains in place unless you explicitly adopt the source.
 
 Two consequences worth expecting:
 

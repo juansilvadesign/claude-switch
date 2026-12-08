@@ -270,7 +270,7 @@ pub fn purge(store: &Store, profile: &str) -> Result<()> {
     if let Some((raw, retained)) = retained
         && raw != retained
     {
-        atomic::write(&history_path, &retained)
+        atomic::write_private(&history_path, &retained)
             .map_err(|error| anyhow::anyhow!("limits.jsonl: {error}"))?;
     }
     billing.profiles.remove(profile);

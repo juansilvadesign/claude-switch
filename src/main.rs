@@ -1,6 +1,7 @@
 mod agy;
 mod atomic;
 mod codex;
+mod exe;
 mod gateway;
 mod key;
 mod limits;
@@ -48,11 +49,15 @@ impl Cli {
         let raw: Vec<OsString> = input.into_iter().map(Into::into).collect();
         let mut cli = <Self as Parser>::try_parse_from(raw.clone())?;
         if let Some(Commands::Use { args, .. }) = &mut cli.command {
-            // Clap consumes the `--` separator. Claude must receive it as typed.
+            // Only the first argument after the profile can be cswitch's separator.
             if let Some(use_index) = raw.iter().enumerate().skip(1).find_map(|(index, part)| {
                 if part == "use" { Some(index) } else { None }
             }) {
-                *args = raw.iter().skip(use_index + 2).cloned().collect();
+                let trailing = &raw[use_index + 2..];
+                *args = trailing
+                    .strip_prefix(&[OsString::from("--")])
+                    .unwrap_or(trailing)
+                    .to_vec();
             }
         }
         Ok(cli)
@@ -283,6 +288,9 @@ enum KeyAction {
         name: String,
         #[arg(long)]
         replace_helper: bool,
+        /// Remove credential entries already present in the profile's env
+        #[arg(long)]
+        replace_env_credentials: bool,
     },
     /// Remove the saved key and cswitch-managed helper
     Clear { name: String },
@@ -477,11 +485,12 @@ fn main() -> Result<()> {
             KeyAction::Set {
                 name,
                 replace_helper,
+                replace_env_credentials,
             } => {
                 let terminal = io::stdin().is_terminal();
                 let input = key::read_key_input()?;
                 key::validate_key_input(&input)?;
-                key::precheck_set_key(&manager, &name, replace_helper)?;
+                key::precheck_set_key(&manager, &name, replace_helper, replace_env_credentials)?;
                 let gateway_input = if terminal {
                     key::read_gateway_input(&key::gateway_display(&manager, &name))?
                 } else {
@@ -495,6 +504,7 @@ fn main() -> Result<()> {
                     &input,
                     &executable,
                     replace_helper,
+                    replace_env_credentials,
                     &gateway_input,
                     save_defaults,
                     Utc::now(),
@@ -544,6 +554,7 @@ fn main() -> Result<()> {
             purge_usage,
             force,
         }) => {
+            profile::validate_profile_component(&name)?;
             let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
             match remove_profile_with_usage(&manager, &name, purge_usage, force, directory) {
                 Ok(_) => println!("Profile '{}' removed.", name),
@@ -797,12 +808,18 @@ fn remove_profile_with_usage(
     force: bool,
     directory: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let profile = manager.get_profile(name)?;
+    profile::validate_profile_component(name)?;
+    let registry = manager.load_registry()?;
+    let Some(profile) = registry.profiles.get(name) else {
+        return manager.remove_interrupted_login(name);
+    };
     if profile.tool == Tool::Antigravity && !force {
         let local = manager
             .agy_farm_health(name)
-            .map(|health| health.local)
-            .unwrap_or_default();
+            .map_err(|error| anyhow::anyhow!(
+                "Profile '{name}' HOME could not be checked: {error}. Run: cswitch remove {name} --force"
+            ))?
+            .local;
         if !local.is_empty() {
             anyhow::bail!(
                 "Profile '{name}' has local HOME entries: {}. Removing the profile deletes them. Run: cswitch remove {name} --force",
@@ -847,6 +864,49 @@ mod agy_remove_tests {
         .unwrap();
         fs::create_dir_all(manager.profile_dir("g").join("home/.gemini")).unwrap();
         (tmp, manager)
+    }
+
+    #[test]
+    fn interrupted_login_remove_command_clears_only_marked_profiles() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let manager = ProfileManager::with_base_dir(home.join(".claude-switch")).unwrap();
+        fs::create_dir(home.join("project")).unwrap();
+        fs::write(home.join("project/real"), b"real HOME bytes").unwrap();
+
+        let unmanaged = manager.profile_dir("unmanaged");
+        fs::create_dir(&unmanaged).unwrap();
+        fs::write(unmanaged.join(".keep"), b"unmanaged").unwrap();
+        let error = remove_profile_with_usage(&manager, "unmanaged", false, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not registered") && error.contains("left alone"),
+            "{error}"
+        );
+        assert!(error.contains(&unmanaged.display().to_string()), "{error}");
+        assert_eq!(fs::read(unmanaged.join(".keep")).unwrap(), b"unmanaged");
+
+        for tool in ["antigravity", "codex"] {
+            let dir = manager.profile_dir(tool);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join(".cswitch-login-stage"),
+                format!("{tool}\n{tool}\n"),
+            )
+            .unwrap();
+            symlink(home.join("project"), dir.join("linked-project")).unwrap();
+
+            remove_profile_with_usage(&manager, tool, false, false, None).unwrap();
+
+            assert!(!dir.exists());
+            assert!(!manager.base_dir.join("registry.json").exists());
+            assert_eq!(
+                fs::read(home.join("project/real")).unwrap(),
+                b"real HOME bytes"
+            );
+            assert_eq!(fs::read_dir(home.join("project")).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -895,8 +955,8 @@ mod agy_remove_tests {
     }
 
     #[test]
-    fn agy_remove_accepts_missing_or_linked_home_without_force() {
-        // Known-bad: propagating farm_health errors blocks removal of an unreadable farm.
+    fn agy_remove_requires_force_for_missing_or_linked_home() {
+        // A missing or linked HOME also means its local entries could not be checked.
         for linked in [false, true] {
             let (tmp, manager) = setup(Tool::Antigravity);
             let home = manager.profile_dir("g").join("home");
@@ -907,13 +967,57 @@ mod agy_remove_tests {
                 fs::write(outside.join("keep"), b"outside intact").unwrap();
                 symlink(&outside, &home).unwrap();
             }
-            remove_profile_with_usage(&manager, "g", false, false, None).unwrap();
+            let error = remove_profile_with_usage(&manager, "g", false, false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("HOME could not be checked"), "{error}");
+            assert!(manager.get_profile("g").is_ok());
+            assert!(manager.profile_dir("g").is_dir());
+            remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
             assert!(manager.get_profile("g").is_err());
             assert!(!manager.profile_dir("g").exists());
             if linked {
                 assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside intact");
             }
         }
+    }
+
+    #[test]
+    fn agy_remove_requires_force_for_an_unreadable_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, manager) = setup(Tool::Antigravity);
+        let profile = manager.profile_dir("g");
+        let home = profile.join("home");
+        let real = tmp.path().join("fake-real-home");
+        fs::create_dir_all(real.join("work/nested")).unwrap();
+        fs::write(real.join("work/nested/entry"), b"keep these bytes").unwrap();
+        fs::write(real.join("top"), b"keep these too").unwrap();
+        agy::link_farm(&real, &profile).unwrap();
+        fs::write(home.join("local"), b"local bytes").unwrap();
+        let registry = manager.base_dir.join("registry.json");
+        let original = fs::read(&registry).unwrap();
+        let permissions = fs::metadata(&home).unwrap().permissions();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = remove_profile_with_usage(&manager, "g", false, false, None);
+        fs::set_permissions(&home, permissions).unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("HOME could not be checked"), "{error}");
+        assert!(error.contains("cswitch remove g --force"), "{error}");
+        assert_eq!(fs::read(registry).unwrap(), original);
+        assert_eq!(fs::read(home.join("local")).unwrap(), b"local bytes");
+        assert_eq!(fs::read_link(home.join("work")).unwrap(), real.join("work"));
+
+        remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
+        assert!(!profile.exists());
+        assert!(manager.get_profile("g").is_err());
+        assert_eq!(
+            fs::read(real.join("work/nested/entry")).unwrap(),
+            b"keep these bytes"
+        );
+        assert_eq!(fs::read(real.join("top")).unwrap(), b"keep these too");
     }
 
     #[test]
@@ -1565,7 +1669,7 @@ fn sync_header(name: &str, dry_run: bool) -> String {
 }
 
 fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Path) -> String {
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 11];
     let mut rows = Vec::<(&str, &str, Option<String>)>::new();
     for entry in &report.entries {
         let skill = &entry.name;
@@ -1573,6 +1677,17 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             SyncAction::Linked => (0, if dry_run { "would link" } else { "linked" }, None),
             SyncAction::AlreadyLinked => {
                 counts[1] += 1;
+                continue;
+            }
+            SyncAction::Copied { backup } => (
+                9,
+                "copied",
+                backup
+                    .as_ref()
+                    .map(|path| format!("backup: {}", pretty_path(path, home))),
+            ),
+            SyncAction::AlreadyCopied => {
+                counts[10] += 1;
                 continue;
             }
             SyncAction::Migrated { backup } => (
@@ -1628,7 +1743,7 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
             None => format!("  {label:<label_width$}  {skill}"),
         });
     }
-    lines.push(format!(
+    let mut summary = format!(
         "  counts: linked {}, already linked {}, migrated {}, adopted {}, diverged {}, foreign link {}, removed {}, profile-only {}, failed {}",
         counts[0],
         counts[1],
@@ -1639,7 +1754,14 @@ fn format_sync_report(name: &str, report: &SyncReport, dry_run: bool, home: &Pat
         counts[6],
         counts[7],
         counts[8]
-    ));
+    );
+    if counts[9] > 0 || counts[10] > 0 {
+        summary.push_str(&format!(
+            ", copied {}, already copied {}",
+            counts[9], counts[10]
+        ));
+    }
+    lines.push(summary);
     lines.join("\n") + "\n"
 }
 
@@ -1658,6 +1780,7 @@ fn handle_add(
     force: bool,
     include_history: bool,
 ) -> Result<()> {
+    profile::validate_new_profile_name(name)?;
     match detect_current_account() {
         Some(acct) => {
             let email = acct.email.as_deref().unwrap_or("unknown");
@@ -1852,6 +1975,17 @@ mod tests {
                 }
             })
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "key", "set", "n", "--replace-env-credentials"])
+                .unwrap()
+                .command,
+            Some(Commands::Key {
+                action: KeyAction::Set {
+                    replace_env_credentials: true,
+                    ..
+                }
+            })
+        ));
         assert!(Cli::try_parse_from(["cswitch", "key", "set", "n", "synthetic-secret"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["cswitch", "gateway", "list"])
@@ -1899,6 +2033,7 @@ mod tests {
             "api",
             key_canary,
             &executable,
+            false,
             false,
             &input,
             true,
@@ -2233,12 +2368,20 @@ mod tests {
     }
 
     #[test]
-    fn use_passes_double_dash_verbatim() {
-        // Clap normally consumes its own argument separator.
+    fn use_drops_only_the_separator_after_the_profile() {
         assert_eq!(
             use_args(&["cswitch", "use", "personal", "--", "-p", "two words"]),
-            ["--", "-p", "two words"]
+            ["-p", "two words"]
         );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "--", "--", "x"]),
+            ["--", "x"]
+        );
+        assert_eq!(
+            use_args(&["cswitch", "use", "personal", "-p", "--", "x"]),
+            ["-p", "--", "x"]
+        );
+        assert!(use_args(&["cswitch", "use", "personal", "--"]).is_empty());
     }
 
     #[test]
@@ -2316,6 +2459,68 @@ mod tests {
         };
         let short_output = format_sync_report("work", &short, false, tmp.path());
         assert_eq!(short_output.lines().nth(1), Some("  linked  z"));
+    }
+
+    #[test]
+    fn sync_output_reports_copies_separately_from_links() {
+        let tmp = TempDir::new().unwrap();
+        let report = SyncReport {
+            entries: vec![
+                SyncEntry {
+                    name: "new".into(),
+                    action: SyncAction::Copied { backup: None },
+                },
+                SyncEntry {
+                    name: "existing".into(),
+                    action: SyncAction::AlreadyCopied,
+                },
+            ],
+        };
+
+        let output = format_sync_report("work", &report, false, tmp.path());
+
+        assert_eq!(output.lines().nth(1), Some("  copied  new"));
+        assert!(output.contains("counts: linked 0,"));
+        assert!(output.contains(", copied 1, already copied 1"));
+    }
+
+    #[test]
+    fn sync_refuses_to_recreate_a_missing_profile_during_sync_all() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let claude_home = home.join(".claude");
+        let manager =
+            ProfileManager::with_paths(home.join(".claude-switch"), claude_home.clone()).unwrap();
+        let seed = home.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        manager.add_profile_from("missing", &seed).unwrap();
+        manager.add_profile_from("good", &seed).unwrap();
+        fs::remove_dir_all(manager.profile_dir("missing")).unwrap();
+        fs::create_dir_all(claude_home.join("skills")).unwrap();
+        fs::write(claude_home.join("skills/alpha"), "shared").unwrap();
+        let opts = SyncOptions {
+            dry_run: false,
+            adopt: Vec::new(),
+        };
+
+        let (output, failed) = sync_profile_blocks(
+            &manager,
+            &["missing".into(), "good".into()],
+            &opts,
+            home,
+            true,
+        )
+        .unwrap();
+
+        assert!(failed);
+        assert!(output.starts_with("missing:\n  error: Profile directory"));
+        assert!(output.contains("Re-add it with: cswitch add missing"));
+        assert!(output.contains("\ngood:\n"));
+        assert_eq!(
+            fs::read(manager.profile_dir("good").join("skills/alpha")).unwrap(),
+            b"shared"
+        );
+        assert!(!manager.profile_dir("missing").exists());
     }
 
     #[test]

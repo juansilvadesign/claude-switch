@@ -1,9 +1,12 @@
 //! Antigravity profile HOME management. All inputs are explicit paths or bytes.
 
+#[cfg(unix)]
 use crate::atomic;
 use crate::codex::jwt_claims;
 use crate::profile::{copy_dir_all_filtered, copy_symlink};
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,7 @@ pub const AGY_ACTIVITY_MARKERS: &[&str] = &[
     "home/.gemini/antigravity-cli/brain",
 ];
 
+#[cfg(unix)]
 const FARM_MANIFEST: &str = "agy-links.json";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,21 +52,6 @@ pub fn ensure_supported(unix: bool) -> Result<()> {
 
 pub fn profile_home(profile_dir: &Path) -> PathBuf {
     profile_dir.join("home")
-}
-
-/// Clean only the entries a login staged in an already-existing empty profile.
-pub fn cleanup_staged_home(profile_dir: &Path) {
-    let home = profile_home(profile_dir);
-    match fs::symlink_metadata(&home) {
-        Ok(meta) if meta.is_dir() => {
-            let _ = fs::remove_dir_all(&home);
-        }
-        Ok(_) => {
-            let _ = fs::remove_file(&home);
-        }
-        Err(_) => {}
-    }
-    let _ = fs::remove_file(profile_dir.join(FARM_MANIFEST));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

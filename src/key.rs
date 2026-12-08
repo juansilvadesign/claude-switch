@@ -3,7 +3,7 @@
 use crate::atomic;
 use crate::gateway::{self, GatewayInput};
 use crate::limits::read_claude_json;
-use crate::profile::{ProfileManager, Tool, shell_quote};
+use crate::profile::{ProfileManager, Tool, shell_quote, valid_profile_name};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -481,10 +481,33 @@ pub fn has_key(manager: &ProfileManager, name: &str) -> bool {
 }
 
 pub fn remove_key(base_dir: &Path, name: &str) -> Result<()> {
-    // Remove sidecars before callers touch the profile directory or registry.
-    let _ = read_manifest(base_dir, name)?;
+    match fs::symlink_metadata(base_dir.join("keys")) {
+        Ok(meta) if !meta.is_dir() => {
+            eprintln!(
+                "cswitch: warning: skipped key cleanup because keys is not a regular directory."
+            );
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     remove_manifest(base_dir, name)?;
     remove_key_file(base_dir, name)
+}
+
+fn remove_regular_sidecar(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => bail!("Key sidecar is not a regular file."),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn check_key_directory(base_dir: &Path) -> Result<()> {
@@ -501,12 +524,7 @@ fn check_key_directory(base_dir: &Path) -> Result<()> {
 
 fn remove_key_file(base_dir: &Path, name: &str) -> Result<()> {
     check_key_directory(base_dir)?;
-    let path = key_path(base_dir, name);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    remove_regular_sidecar(&key_path(base_dir, name))
 }
 
 pub fn manifest_path(base_dir: &Path, name: &str) -> PathBuf {
@@ -528,12 +546,15 @@ fn read_manifest(base_dir: &Path, name: &str) -> Result<Option<BTreeSet<String>>
         fs::read(path).map_err(|_| anyhow::anyhow!("Gateway manifest is unsafe or invalid."))?;
     let names: Vec<String> = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Gateway manifest is unsafe or invalid."))?;
-    if names
-        .iter()
-        .any(|name| !gateway::valid_env_name(name) || gateway::credential_name(name))
+    if names.iter().any(|name| !gateway::valid_env_name(name))
         || names.windows(2).any(|pair| pair[0] >= pair[1])
     {
         bail!("Gateway manifest is unsafe or invalid.");
+    }
+    for name in names.iter().filter(|name| gateway::credential_name(name)) {
+        eprintln!(
+            "cswitch: warning: legacy gateway setting {name} will be removed on the next key edit."
+        );
     }
     Ok(Some(names.into_iter().collect()))
 }
@@ -548,18 +569,7 @@ fn write_manifest(base_dir: &Path, name: &str, names: &BTreeSet<String>) -> Resu
 
 fn remove_manifest(base_dir: &Path, name: &str) -> Result<()> {
     check_key_directory(base_dir)?;
-    match fs::remove_file(manifest_path(base_dir, name)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    remove_regular_sidecar(&manifest_path(base_dir, name))
 }
 
 fn valid_key(key: &str) -> bool {
@@ -609,8 +619,48 @@ pub struct SetOutcome {
     pub gateway_lines: Vec<String>,
 }
 
-pub fn precheck_set_key(manager: &ProfileManager, name: &str, replace_helper: bool) -> Result<()> {
-    if !valid_name(name) {
+fn env_entry_contains_credentials(name: &str, value: &Value) -> bool {
+    gateway::credential_name(name) || value.as_str().and_then(gateway::credential_value).is_some()
+}
+
+fn check_foreign_env_credentials(
+    settings: &Map<String, Value>,
+    owned: &BTreeSet<String>,
+    replace: bool,
+) -> Result<Vec<String>> {
+    let Some(env) = settings.get("env") else {
+        return Ok(Vec::new());
+    };
+    let env = env
+        .as_object()
+        .context("settings.json env is not an object.")?;
+    let names: Vec<_> = env
+        .iter()
+        .filter(|(name, value)| {
+            !owned.contains(*name) && env_entry_contains_credentials(name, value)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !replace && !names.is_empty() {
+        let display = names
+            .iter()
+            .map(|name| name.escape_default().to_string())
+            .collect::<Vec<_>>();
+        bail!(
+            "settings.json has foreign env credentials: {}. Remove these entries or use --replace-env-credentials.",
+            display.join(", ")
+        );
+    }
+    Ok(names)
+}
+
+pub fn precheck_set_key(
+    manager: &ProfileManager,
+    name: &str,
+    replace_helper: bool,
+    replace_env_credentials: bool,
+) -> Result<()> {
+    if !valid_profile_name(name) {
         bail!("Invalid profile name.");
     }
     if manager.get_profile(name)?.tool != Tool::Claude {
@@ -618,14 +668,12 @@ pub fn precheck_set_key(manager: &ProfileManager, name: &str, replace_helper: bo
     }
     let settings = manager.profile_dir(name).join("settings.json");
     let state = read_settings(&settings)?;
-    let _ = read_manifest(&manager.base_dir, name)?;
+    let owned = read_manifest(&manager.base_dir, name)?.unwrap_or_default();
     let object = state
         .json
         .as_object()
         .expect("read_settings returns an object");
-    if object.get("env").is_some_and(|value| !value.is_object()) {
-        bail!("settings.json env is not an object.");
-    }
+    check_foreign_env_credentials(object, &owned, replace_env_credentials)?;
     if object.contains_key("apiKeyHelper")
         && object
             .get("apiKeyHelper")
@@ -655,6 +703,7 @@ pub fn set_key(
         input,
         executable,
         replace_helper,
+        false,
         &GatewayInput::Keep,
         false,
         now,
@@ -668,13 +717,14 @@ pub fn set_key_with_gateway(
     input: &str,
     executable: &Path,
     replace_helper: bool,
+    replace_env_credentials: bool,
     gateway_input: &GatewayInput,
     save_defaults: bool,
     now: DateTime<Utc>,
 ) -> Result<SetOutcome> {
     let key = validate_key_input(input)?;
-    precheck_set_key(manager, name, replace_helper)?;
-    let executable = fs::canonicalize(executable).context("Cannot resolve cswitch executable")?;
+    precheck_set_key(manager, name, replace_helper, replace_env_credentials)?;
+    let executable = crate::exe::path_visible(executable);
     let helper = format!(
         "{} key print {name}",
         shell_quote(&executable.to_string_lossy())
@@ -696,7 +746,11 @@ pub fn set_key_with_gateway(
         GatewayInput::Json { settings, .. } => settings.clone(),
     };
     let new_names: BTreeSet<String> = match gateway_input {
-        GatewayInput::Keep => old_names.clone(),
+        GatewayInput::Keep => old_names
+            .iter()
+            .filter(|name| !gateway::credential_name(name))
+            .cloned()
+            .collect(),
         _ => new_settings.keys().cloned().collect(),
     };
     let had_saved_defaults = match gateway_input {
@@ -713,6 +767,7 @@ pub fn set_key_with_gateway(
     let edit = Edit::Set {
         helper: &helper,
         replace: replace_helper,
+        replace_env_credentials,
         gateway: gateway_edit,
         owned: &old_names,
     };
@@ -724,7 +779,7 @@ pub fn set_key_with_gateway(
         write_manifest(&manager.base_dir, name, &union)?;
     }
     let edited = edit_settings(&settings, &manager.base_dir, name, edit, now, |_| {})?;
-    if !matches!(gateway_input, GatewayInput::Keep) {
+    if !matches!(gateway_input, GatewayInput::Keep) || new_names != old_names {
         if new_names.is_empty() {
             remove_manifest(&manager.base_dir, name)?;
         } else {
@@ -791,7 +846,7 @@ pub struct ClearOutcome {
 }
 
 pub fn clear_key(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Result<ClearOutcome> {
-    if !valid_name(name) {
+    if !valid_profile_name(name) {
         bail!("Invalid profile name.");
     }
     if manager.get_profile(name)?.tool != Tool::Claude {
@@ -900,7 +955,11 @@ pub(crate) fn shell_words(command: &str) -> Option<Vec<String>> {
 
 pub fn managed_helper_name(command: &str) -> Option<String> {
     let words = shell_words(command)?;
-    if words.len() != 4 || words[1] != "key" || words[2] != "print" || !valid_name(&words[3]) {
+    if words.len() != 4
+        || words[1] != "key"
+        || words[2] != "print"
+        || !valid_profile_name(&words[3])
+    {
         return None;
     }
     let file = Path::new(&words[0]).file_name()?.to_str()?;
@@ -971,6 +1030,7 @@ pub fn edit_statusline(
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
     mode: u32,
 }
 
@@ -1003,11 +1063,10 @@ fn stamp(path: &Path) -> Result<Option<Stamp>> {
         use std::os::unix::fs::PermissionsExt;
         metadata.permissions().mode() & 0o7777
     };
-    #[cfg(not(unix))]
-    let mode = 0o600;
     Ok(Some(Stamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
+        #[cfg(unix)]
         mode,
     }))
 }
@@ -1039,6 +1098,7 @@ enum Edit<'a> {
     Set {
         helper: &'a str,
         replace: bool,
+        replace_env_credentials: bool,
         gateway: GatewayEdit<'a>,
         owned: &'a BTreeSet<String>,
     },
@@ -1150,6 +1210,7 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
         Edit::Set {
             helper,
             replace,
+            replace_env_credentials,
             gateway,
             owned,
         } => {
@@ -1157,6 +1218,13 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                 bail!(
                     "settings.json has a foreign apiKeyHelper; use --replace-helper to replace it."
                 );
+            }
+            let foreign_credentials =
+                check_foreign_env_credentials(object, owned, replace_env_credentials)?;
+            if let Some(env) = object.get_mut("env").and_then(Value::as_object_mut) {
+                for name in foreign_credentials {
+                    env.remove(&name);
+                }
             }
             // Every key set makes one settings edit and backup, including a piped key rotation.
             let mut changed = true;
@@ -1208,8 +1276,16 @@ fn merge_settings(source: &Value, name: &str, edit: Edit<'_>) -> Result<Merge> {
                     changed = true;
                     object.remove("env");
                 }
-            } else if object.get("env").is_some_and(|value| !value.is_object()) {
-                bail!("settings.json env is not an object.");
+            } else if let Some(env) = object.get_mut("env") {
+                let env = env
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("settings.json env is not an object."))?;
+                env.retain(|name, value| {
+                    !owned.contains(name) || !env_entry_contains_credentials(name, value)
+                });
+                if env.is_empty() {
+                    object.remove("env");
+                }
             }
             Ok(Merge {
                 json,
@@ -1331,7 +1407,8 @@ fn edit_settings_with_backup_hook<F: FnMut(usize), G: FnMut(usize)>(
                 return Ok(false);
             }
             if let Some(original) = &state.bytes {
-                backup_settings(base_dir, name, original, now)?;
+                let redacted = redact_env_credentials(&state.json)?;
+                backup_settings(base_dir, name, redacted.as_deref().unwrap_or(original), now)?;
             }
             after_backup(attempt);
             // The backup itself takes time: compare again immediately before rename.
@@ -1354,6 +1431,25 @@ fn edit_settings_with_backup_hook<F: FnMut(usize), G: FnMut(usize)>(
     bail!("settings.json is changing under us; close Claude sessions of '{name}' and retry")
 }
 
+fn redact_env_credentials(settings: &Value) -> Result<Option<Vec<u8>>> {
+    let has_credentials = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .is_some_and(|env| {
+            env.iter()
+                .any(|(name, value)| env_entry_contains_credentials(name, value))
+        });
+    if !has_credentials {
+        return Ok(None);
+    }
+    let mut redacted = settings.clone();
+    redacted["env"]
+        .as_object_mut()
+        .expect("checked env object")
+        .retain(|name, value| !env_entry_contains_credentials(name, value));
+    Ok(Some(serde_json::to_vec_pretty(&redacted)?))
+}
+
 fn backup_settings(base_dir: &Path, name: &str, original: &[u8], now: DateTime<Utc>) -> Result<()> {
     let directory = base_dir.join("backups/settings").join(name);
     fs::create_dir_all(&directory)?;
@@ -1374,9 +1470,14 @@ fn backup_settings(base_dir: &Path, name: &str, original: &[u8], now: DateTime<U
 
 /// Remove a copied command that would bill a different profile's key.
 pub fn strip_copied_helper(path: &Path, base_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
     let Some(metadata) = fs::symlink_metadata(path).ok() else {
         return Ok(());
     };
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
     let bytes = fs::read(path)?;
     let mut json: Value = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Copied settings.json is not valid JSON."))?;
@@ -1544,6 +1645,7 @@ pub fn parse_gateway_input(input: &str) -> Result<GatewayInput> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintGate {
     Terminal,
+    #[cfg(unix)]
     InsecureMode,
 }
 
@@ -1566,7 +1668,7 @@ pub fn print_key(
     is_terminal: bool,
     output: &mut impl Write,
 ) -> std::result::Result<(), (i32, &'static str)> {
-    if !valid_name(name) {
+    if !valid_profile_name(name) {
         return Err((1, "cswitch: key unavailable"));
     }
     if print_gate(is_terminal, None).is_err() {
@@ -1578,6 +1680,7 @@ pub fn print_key(
         return Err((1, "cswitch: key unavailable"));
     }
     let mut file = File::open(&path).map_err(|_| (1, "cswitch: key unavailable"))?;
+    #[cfg(unix)]
     let metadata = file
         .metadata()
         .map_err(|_| (1, "cswitch: key unavailable"))?;
@@ -1617,6 +1720,7 @@ mod tests {
         Edit::Set {
             helper,
             replace,
+            replace_env_credentials: false,
             gateway: GatewayEdit::Keep,
             owned: &EMPTY_NAMES,
         }
@@ -2220,6 +2324,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &input,
             true,
             now(),
@@ -2288,6 +2393,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &first,
             false,
             now(),
@@ -2307,6 +2413,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &second,
             false,
@@ -2342,6 +2449,7 @@ mod tests {
             "TESTKEY",
             &executable,
             true,
+            false,
             &GatewayInput::Keep,
             false,
             now(),
@@ -2354,6 +2462,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &GatewayInput::Keep,
             false,
@@ -2402,6 +2511,7 @@ mod tests {
             "n",
             "TESTKEY",
             &executable,
+            false,
             false,
             &gateway,
             false,
@@ -2481,6 +2591,155 @@ mod tests {
     }
 
     #[test]
+    fn precheck_foreign_env_credentials_refuse_before_gateway_entry() {
+        let (_tmp, manager, _) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let settings =
+            br#"{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY","OTHER":"keep"}}"#;
+        fs::write(&path, settings).unwrap();
+
+        let error = precheck_set_key(&manager, "n", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ANTHROPIC_AUTH_TOKEN"));
+        assert!(error.contains("--replace-env-credentials"));
+        assert!(!error.contains("CANARY"));
+        assert!(precheck_set_key(&manager, "n", false, true).is_ok());
+
+        assert_eq!(fs::read(&path).unwrap(), settings);
+        assert!(!key_path(&manager.base_dir, "n").exists());
+        assert!(!manifest_path(&manager.base_dir, "n").exists());
+    }
+
+    #[test]
+    fn key_set_refuses_foreign_env_credentials_until_explicit_replacement() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let previous = serde_json::to_vec(&json!({"theme":"dark","env":{
+            "ANTHROPIC_BASE_URL":"https://old.example.com",
+            "ANTHROPIC_AUTH_TOKEN":"FOREIGN-CANARY",
+            "HTTPS_PROXY":"https://FOREIGN-CANARY@proxy.example.com",
+            "API_TIMEOUT_MS":"1000",
+        }}))
+        .unwrap();
+        fs::write(&path, &previous).unwrap();
+        let gateway = parse_gateway_input("https://new.example.com").unwrap();
+        let set = |replace| {
+            set_key_with_gateway(
+                &manager,
+                "n",
+                "NEW-KEY-CANARY",
+                &executable,
+                false,
+                replace,
+                &gateway,
+                false,
+                now(),
+            )
+        };
+
+        let error = set(false)
+            .err()
+            .expect("foreign credentials must block key set")
+            .to_string();
+        assert!(error.contains("ANTHROPIC_AUTH_TOKEN"));
+        assert!(error.contains("HTTPS_PROXY"));
+        assert!(error.contains("--replace-env-credentials"));
+        assert!(!error.contains("CANARY"));
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert!(!has_key(&manager, "n"));
+        assert!(!manager.base_dir.join("backups/settings/n").exists());
+
+        set(true).unwrap();
+
+        let settings = fs::read_to_string(&path).unwrap();
+        let json: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            json["env"],
+            json!({
+                "ANTHROPIC_BASE_URL":"https://new.example.com", "API_TIMEOUT_MS":"1000"
+            })
+        );
+        assert!(!settings.contains("CANARY"));
+        assert_eq!(
+            fs::read_to_string(key_path(&manager.base_dir, "n")).unwrap(),
+            "NEW-KEY-CANARY\n"
+        );
+        let backups = fs::read_dir(manager.base_dir.join("backups/settings/n"))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(backups.len(), 1);
+        let backup = fs::read_to_string(backups[0].path()).unwrap();
+        assert!(!backup.contains("CANARY"));
+        let backup: Value = serde_json::from_str(&backup).unwrap();
+        assert_eq!(backup["theme"], "dark");
+        assert_eq!(
+            backup["env"]["ANTHROPIC_BASE_URL"],
+            "https://old.example.com"
+        );
+    }
+
+    #[test]
+    fn expanded_gateway_filter_retires_a_legacy_owned_name_on_key_edit() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"env":{
+                "ANTHROPIC_BASE_URL":"https://gateway.example.com",
+                "OPENROUTER_APIKEY":"synthetic-canary"
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        write_manifest(
+            &manager.base_dir,
+            "n",
+            &BTreeSet::from(["ANTHROPIC_BASE_URL".into(), "OPENROUTER_APIKEY".into()]),
+        )
+        .unwrap();
+
+        set_key(&manager, "n", "SYNTHETICKEY", &executable, false, now()).unwrap();
+
+        assert_eq!(
+            read_manifest(&manager.base_dir, "n").unwrap().unwrap(),
+            BTreeSet::from(["ANTHROPIC_BASE_URL".into()]),
+        );
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(settings["env"].get("OPENROUTER_APIKEY").is_none());
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            "https://gateway.example.com"
+        );
+    }
+
+    #[test]
+    fn expanded_gateway_filter_keeps_owned_vertex_toggle_on_key_edit() {
+        let (_tmp, manager, executable) = manager_with_profile();
+        let path = manager.profile_dir("n").join("settings.json");
+        let env = json!({
+            "ANTHROPIC_BASE_URL":"https://gateway.example.com",
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH":"1",
+        });
+        fs::write(&path, serde_json::to_vec(&json!({"env":env})).unwrap()).unwrap();
+        let names = BTreeSet::from([
+            "ANTHROPIC_BASE_URL".into(),
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH".into(),
+        ]);
+        write_manifest(&manager.base_dir, "n", &names).unwrap();
+
+        set_key(&manager, "n", "SYNTHETICKEY", &executable, false, now()).unwrap();
+
+        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(settings["env"], env);
+        assert_eq!(
+            read_manifest(&manager.base_dir, "n").unwrap().unwrap(),
+            names
+        );
+    }
+
+    #[test]
     fn invalid_manifest_refuses_set_before_storing_key() {
         // Known-bad: guessing owned env names from an invalid manifest can erase foreign settings.
         let (_tmp, manager, executable) = manager_with_profile();
@@ -2492,6 +2751,7 @@ mod tests {
             "n",
             "TESTKEY",
             &executable,
+            false,
             false,
             &gateway,
             false,
@@ -2515,6 +2775,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &json,
             true,
             now(),
@@ -2526,6 +2787,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &url,
             false,
@@ -2539,6 +2801,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &unknown,
             false,
@@ -2567,6 +2830,7 @@ mod tests {
             "TESTKEY",
             &executable,
             false,
+            false,
             &input,
             false,
             now(),
@@ -2581,6 +2845,7 @@ mod tests {
             "n",
             "NEWKEY",
             &executable,
+            false,
             false,
             &input,
             false,
@@ -2682,7 +2947,7 @@ mod tests {
         let (_tmp, manager, executable) = codex_manager_with_profile();
         let settings = manager.profile_dir("n").join("settings.json");
         assert!(
-            precheck_set_key(&manager, "n", false)
+            precheck_set_key(&manager, "n", false, false)
                 .unwrap_err()
                 .to_string()
                 .contains("Claude-only")
