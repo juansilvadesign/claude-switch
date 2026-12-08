@@ -146,6 +146,13 @@ fn request(
     tool_touches: Vec<ToolTouch>,
 ) -> Request {
     let cache = &usage["cache_creation"];
+    let cache_write_5m = if cache.get("ephemeral_5m_input_tokens").is_none()
+        && cache.get("ephemeral_1h_input_tokens").is_none()
+    {
+        number(usage, "cache_creation_input_tokens")
+    } else {
+        number(cache, "ephemeral_5m_input_tokens")
+    };
     let tools = &usage["server_tool_use"];
     Request {
         key,
@@ -157,7 +164,7 @@ fn request(
         model: model.to_string(),
         input: number(usage, "input_tokens"),
         output: number(usage, "output_tokens"),
-        cache_write_5m: number(cache, "ephemeral_5m_input_tokens"),
+        cache_write_5m,
         cache_write_1h: number(cache, "ephemeral_1h_input_tokens"),
         cache_read: number(usage, "cache_read_input_tokens"),
         web_searches: number(tools, "web_search_requests"),
@@ -178,26 +185,33 @@ fn request(
     }
 }
 
+const MAX_TITLE_CHARS: usize = 200;
+
 fn title(row: &Value, message: &Value) -> Option<(String, String)> {
     let kind = string(row, "type")?;
-    match kind {
-        "custom-title" => string(row, "customTitle")
-            .or_else(|| string(row, "title"))
-            .map(|value| (value.to_string(), "rename".to_string())),
-        "ai-title" => string(row, "title")
-            .or_else(|| string(row, "aiTitle"))
-            .map(|value| (value.to_string(), "ai-title".to_string())),
-        "system" if string(row, "subtype") == Some("ai-title") => string(row, "title")
-            .or_else(|| string(row, "aiTitle"))
-            .map(|value| (value.to_string(), "ai-title".to_string())),
-        "user" => {
-            let content = message.get("content")?.as_str()?;
-            content
-                .strip_prefix("/rename ")
-                .map(|value| (value.trim().to_string(), "rename".to_string()))
-        }
-        _ => None,
-    }
+    let (value, source) = match kind {
+        "custom-title" => (
+            string(row, "customTitle").or_else(|| string(row, "title"))?,
+            "rename",
+        ),
+        "ai-title" => (
+            string(row, "title").or_else(|| string(row, "aiTitle"))?,
+            "ai-title",
+        ),
+        "system" if string(row, "subtype") == Some("ai-title") => (
+            string(row, "title").or_else(|| string(row, "aiTitle"))?,
+            "ai-title",
+        ),
+        "user" => (
+            string(message, "content")?.strip_prefix("/rename ")?.trim(),
+            "rename",
+        ),
+        _ => return None,
+    };
+    Some((
+        value.chars().take(MAX_TITLE_CHARS).collect(),
+        source.to_string(),
+    ))
 }
 
 fn cost(row: &Value) -> Option<CostState> {
@@ -364,6 +378,28 @@ mod tests {
                 .requests
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cache_creation_total_counts_as_five_minute_writes_without_breakdown() {
+        let mut row = json!({"type":"assistant","timestamp":"2030-01-01T12:00:00Z","sessionId":"sample",
+            "requestId":"req","message":{"id":"msg","model":"claude-sonnet-5","usage":{
+                "cache_creation_input_tokens":1000}}});
+        let counts = |row: &Value| {
+            let parsed = parse(row.to_string().as_bytes(), "sample")
+                .unwrap()
+                .unwrap();
+            (
+                parsed.requests[0].cache_write_5m,
+                parsed.requests[0].cache_write_1h,
+            )
+        };
+
+        assert_eq!(counts(&row), (1000, 0));
+        row["message"]["usage"]["cache_creation"] = json!({});
+        assert_eq!(counts(&row), (1000, 0));
+        row["message"]["usage"]["cache_creation"] = json!({"ephemeral_1h_input_tokens":300});
+        assert_eq!(counts(&row), (0, 300));
     }
 
     #[test]

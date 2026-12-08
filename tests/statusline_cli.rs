@@ -110,6 +110,82 @@ fn built_binary_installs_and_uninstalls_only_named_profile() {
     assert!(!home.path().join(".claude/settings.json").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn statusline_install_writes_the_path_visible_symlink() {
+    let home = TempDir::new().unwrap();
+    let profile = register(home.path(), "work");
+    let cellar = home.path().join("cellar/1.0/bin");
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&cellar).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let versioned = cellar.join("cswitch");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cswitch"), &versioned).unwrap();
+    let visible = bin.join("cswitch");
+    std::os::unix::fs::symlink(&versioned, &visible).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+
+    let output = command(home.path())
+        .args(["statusline", "--install", "work"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("settings.json")).unwrap()).unwrap();
+    let installed = settings["statusLine"]["command"].as_str().unwrap();
+    let escaped = visible.to_string_lossy().replace('\'', "'\\''");
+    assert_eq!(installed, format!("'{escaped}' statusline"));
+}
+
+#[test]
+fn statusline_install_and_uninstall_preserve_settings_key_order() {
+    let home = TempDir::new().unwrap();
+    let profile = register(home.path(), "work");
+    let settings = profile.join("settings.json");
+    let expected = r#"{
+  "zebra": {
+    "z": false,
+    "a": true
+  },
+  "middle": 2,
+  "alpha": [
+    1,
+    2
+  ]
+}"#;
+    let original = expected.replacen(
+        r#"  "middle": 2,"#,
+        r#"  "statusLine": {
+    "type": "command",
+    "command": "cswitch statusline"
+  },
+  "middle": 2,"#,
+        1,
+    );
+    fs::write(&settings, original).unwrap();
+
+    let install = run(
+        home.path(),
+        &["statusline", "--install", "work", "--no-refresh"],
+    );
+    assert!(install.status.success(), "{install:?}");
+    let installed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let keys: Vec<_> = installed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["zebra", "statusLine", "middle", "alpha"]);
+    let uninstall = run(home.path(), &["statusline", "--uninstall", "work"]);
+    assert!(uninstall.status.success(), "{uninstall:?}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), expected);
+}
+
 #[test]
 fn foreign_statusline_refusal_exits_one_without_a_write() {
     // Known-bad: install or uninstall reports a refusal but exits zero.
@@ -198,8 +274,10 @@ fn stale_statusline_prints_before_detached_refresh_and_never_waits_on_lock() {
             value["generated_at"] = serde_json::json!(stale);
             fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
         }
+        age_cursors(&usage, stale);
     };
     make_stale();
+    write_late_request(&profile);
     let payload =
         br#"{"session_id":"00000000-0000-4000-8000-000000000001","cost":{"total_cost_usd":1.70}}"#;
     let render = || {
@@ -301,6 +379,8 @@ fn refresh_child_closes_pipes_and_survives_parent_group_signal() {
         value["generated_at"] = serde_json::json!(stale);
         fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
     }
+    age_cursors(&usage, stale);
+    write_late_request(&profile);
     let mut statusline = command(home.path());
     statusline
         .arg("statusline")
@@ -377,6 +457,7 @@ fn unregistered_config_directory_never_starts_ledger_refresh() {
         value["generated_at"] = serde_json::json!(stale);
         fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
     }
+    age_cursors(&usage, stale);
     let files = ["hourly.json", "chats.json", "cursors.json"];
     let before = files.map(|file| {
         let path = usage.join(file);
@@ -472,6 +553,155 @@ fn mismatched_rollup_starts_a_refresh_and_heals() {
     let healed = render(true);
     assert!(healed.status.success(), "{healed:?}");
     assert!(String::from_utf8_lossy(&healed.stdout).contains("today"));
+}
+
+fn age_cursors(usage: &Path, stale: chrono::DateTime<chrono::Utc>) {
+    fs::File::options()
+        .write(true)
+        .open(usage.join("cursors.json"))
+        .unwrap()
+        .set_modified(stale.into())
+        .unwrap();
+}
+
+fn write_late_request(profile: &Path) {
+    let record = serde_json::json!({
+        "type":"assistant", "timestamp":"2030-01-01T12:00:00Z", "sessionId":"late",
+        "requestId":"late", "message":{"id":"late","model":"claude-opus-5",
+            "usage":{"input_tokens":10,"output_tokens":20}}
+    });
+    fs::write(
+        profile.join("projects/demo/late.jsonl"),
+        format!("{record}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn paired_rollups_survive_noop_refresh_and_display_session_data() {
+    let home = TempDir::new().unwrap();
+    let (profile, usage) = usage_fixture(home.path());
+    fs::write(
+        profile.join(".claude.json"),
+        br#"{"primaryApiKey":"synthetic"}"#,
+    )
+    .unwrap();
+    let refresh = || {
+        let output = command(home.path())
+            .env("CSWITCH_USAGE_DIR", &usage)
+            .args(["usage", "refresh"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    refresh();
+    let paths = [usage.join("hourly.json"), usage.join("chats.json")];
+    let old = chrono::Utc::now() - chrono::Duration::minutes(10);
+    for path in &paths {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        value["generated_at"] = serde_json::json!(old);
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+    age_cursors(&usage, old);
+    let previous = paths.each_ref().map(|path| fs::read(path).unwrap());
+    #[cfg(unix)]
+    let inodes = {
+        use std::os::unix::fs::MetadataExt;
+        paths
+            .each_ref()
+            .map(|path| fs::metadata(path).unwrap().ino())
+    };
+    refresh();
+    assert_eq!(
+        paths.each_ref().map(|path| fs::read(path).unwrap()),
+        previous
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            paths
+                .each_ref()
+                .map(|path| fs::metadata(path).unwrap().ino()),
+            inodes
+        );
+    }
+    let output = run_status(
+        home.path(),
+        Some(br#"{"session_id":"00000000-0000-4000-8000-000000000001"}"#),
+        |command| {
+            command
+                .env("CLAUDE_CONFIG_DIR", &profile)
+                .env("CSWITCH_USAGE_DIR", &usage)
+                .env("COLUMNS", "120")
+                .env("NO_COLOR", "1");
+        },
+    );
+    let line = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(line.contains("chat") && line.contains("today"), "{line}");
+    let today = line.split_once("today").unwrap().1;
+    let today = today.split('·').next().unwrap();
+    assert!(!today.contains('('), "{line}");
+    assert!(!usage.join(".refresh-attempt").exists());
+}
+
+#[test]
+fn paired_rollups_rewrite_both_when_only_chat_rows_change() {
+    let home = TempDir::new().unwrap();
+    let (_, usage) = usage_fixture(home.path());
+    let refresh = || {
+        let output = command(home.path())
+            .env("CSWITCH_USAGE_DIR", &usage)
+            .args(["usage", "refresh"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    refresh();
+    let old = chrono::Utc::now() - chrono::Duration::minutes(10);
+    for name in ["hourly.json", "chats.json"] {
+        let path = usage.join(name);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["generated_at"] = serde_json::json!(old);
+        if name == "chats.json" {
+            value["rows"][0]["input"] = serde_json::json!(u64::MAX);
+        }
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    refresh();
+
+    let hourly = generated_at(&usage.join("hourly.json"));
+    assert!(hourly > old);
+    assert_eq!(generated_at(&usage.join("chats.json")), hourly);
+}
+
+#[cfg(unix)]
+#[test]
+fn chats_file_is_private_on_create_and_migration() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let (_, usage) = usage_fixture(home.path());
+    let refresh = || {
+        let output = command(home.path())
+            .env("CSWITCH_USAGE_DIR", &usage)
+            .args(["usage", "refresh"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    refresh();
+    let path = usage.join("chats.json");
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    let before = fs::read(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    refresh();
+    assert_eq!(mode(), 0o600);
+    assert_eq!(fs::read(path).unwrap(), before);
 }
 
 fn generated_at(path: &Path) -> chrono::DateTime<chrono::Utc> {

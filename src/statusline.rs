@@ -4,7 +4,7 @@ use crate::key;
 use crate::limits::{self, Limits, Snapshot, read_claude_json_once};
 use crate::profile::{self, ProfileManager, Tool};
 use crate::usage::{attribute, billing, chats, metrics, rates};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
 use serde_json::Value;
 use std::fs;
@@ -22,6 +22,7 @@ pub struct DiskData {
     snapshot: Option<Snapshot>,
     headroom: Option<Headroom>,
     hourly: Option<metrics::Hourly>,
+    hourly_freshness: Option<DateTime<Utc>>,
     chats: Option<chats::Chats>,
     settings: Option<(rates::Rates, billing::Billing)>,
 }
@@ -90,7 +91,7 @@ pub fn manage(
     executable: &Path,
     now: DateTime<Utc>,
 ) -> Result<(String, bool)> {
-    let executable = fs::canonicalize(executable).context("Cannot resolve cswitch executable")?;
+    let executable = crate::exe::path_visible(executable);
     let command = match action {
         Action::Install { no_refresh, .. } => Some(format!(
             "{} statusline{}",
@@ -178,11 +179,18 @@ pub fn command_line(no_refresh: bool) -> CommandOutput {
             &usage_dir,
             no_refresh,
             now,
-            disk.hourly.as_ref().map(|hourly| hourly.generated_at),
+            disk.hourly_freshness(),
             disk.chats.is_some(),
         )
     });
     CommandOutput { line, refresh_dir }
+}
+
+impl DiskData {
+    fn hourly_freshness(&self) -> Option<DateTime<Utc>> {
+        self.hourly_freshness
+            .or_else(|| self.hourly.as_ref().map(|hourly| hourly.generated_at))
+    }
 }
 
 fn refresh_dir(
@@ -358,7 +366,7 @@ pub fn read_disk(
     };
     let hourly = ledger_account
         .as_ref()
-        .and_then(|_| metrics::read(usage_dir));
+        .and_then(|_| metrics::read_stored(usage_dir));
     let chats = hourly.as_ref().and_then(|hourly| {
         chats::read(usage_dir).filter(|chats| chats.generated_at == hourly.generated_at)
     });
@@ -392,6 +400,9 @@ pub fn read_disk(
         per_token,
         snapshot,
         headroom,
+        hourly_freshness: hourly
+            .as_ref()
+            .map(|hourly| metrics::freshness(usage_dir, hourly.generated_at)),
         hourly,
         chats,
         settings,
@@ -707,7 +718,7 @@ fn money_segments(
         };
         TodayText {
             base: format!("today {cell}"),
-            age: age_suffix(now, hourly.generated_at),
+            age: disk.hourly_freshness().and_then(|at| age_suffix(now, at)),
         }
     });
     (chat, today)
@@ -917,6 +928,7 @@ mod tests {
             snapshot: None,
             headroom: None,
             hourly: None,
+            hourly_freshness: None,
             chats: None,
             settings: None,
         }
@@ -1887,8 +1899,8 @@ mod tests {
     }
 
     #[test]
-    fn install_quotes_and_canonicalizes_executable_path() {
-        // Known-bads: the command stores an unquoted path or the path as supplied.
+    fn install_quotes_and_keeps_the_supplied_fallback_path() {
+        // The fallback must retain its path spelling while quoting shell characters.
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         register(home, &[("work", Tool::Claude)]);
@@ -1921,32 +1933,10 @@ mod tests {
         assert_eq!(
             words,
             vec![
-                fs::canonicalize(&executable)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                noncanonical.to_string_lossy().into_owned(),
                 "statusline".to_string()
             ]
         );
-        #[cfg(unix)]
-        {
-            let link = home.join("tool-link");
-            std::os::unix::fs::symlink(&executable, &link).unwrap();
-            let (out, failed) = manage(
-                &manager,
-                Some("work"),
-                false,
-                Action::Install {
-                    no_refresh: false,
-                    force: false,
-                },
-                &link,
-                now(),
-            )
-            .unwrap();
-            assert_eq!(out, "work: already installed\n");
-            assert!(!failed);
-        }
     }
 
     #[test]

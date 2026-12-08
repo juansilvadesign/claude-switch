@@ -19,7 +19,7 @@ pub struct Chats {
     pub projects: Vec<ChatProject>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatRow {
     pub profile: String,
     pub session: String,
@@ -47,7 +47,7 @@ impl ChatRow {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatProject {
     pub profile: String,
     pub session: String,
@@ -60,14 +60,13 @@ pub fn read(dir: &Path) -> Option<Chats> {
     (value.version == 1).then_some(value)
 }
 
-pub fn write(
-    dir: &Path,
+pub(super) fn rollup(
     ledger: &Ledger,
     config: &Config,
     labels: &Labels,
     rates: &Rates,
     now: DateTime<Utc>,
-) -> Result<()> {
+) -> Chats {
     let mut grouped =
         BTreeMap::<(String, String, String, Option<String>, Option<PromptTier>), ChatRow>::new();
     let mut sessions = BTreeSet::<(String, String)>::new();
@@ -123,15 +122,16 @@ pub fn write(
             })
         })
         .collect();
-    atomic::write(
-        &dir.join("chats.json"),
-        &serde_json::to_vec_pretty(&Chats {
-            version: 1,
-            generated_at: now,
-            rows: grouped.into_values().collect(),
-            projects,
-        })?,
-    )
+    Chats {
+        version: 1,
+        generated_at: now,
+        rows: grouped.into_values().collect(),
+        projects,
+    }
+}
+
+pub(super) fn save(dir: &Path, chats: &Chats) -> Result<()> {
+    atomic::write_private(&dir.join("chats.json"), &serde_json::to_vec_pretty(chats)?)
 }
 
 #[cfg(test)]
@@ -180,13 +180,9 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2030-01-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        write(
+        save(
             &usage,
-            &ledger,
-            &config,
-            &labels,
-            &super::super::rates::seed(),
-            now,
+            &rollup(&ledger, &config, &labels, &super::super::rates::seed(), now),
         )
         .unwrap();
         let saved = read(&usage).unwrap();
@@ -232,13 +228,15 @@ mod tests {
         let at = DateTime::parse_from_rfc3339("2030-01-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        write(
+        save(
             tmp.path(),
-            &ledger,
-            &Config::default(),
-            &Labels::default(),
-            &super::super::rates::seed(),
-            at,
+            &rollup(
+                &ledger,
+                &Config::default(),
+                &Labels::default(),
+                &super::super::rates::seed(),
+                at,
+            ),
         )
         .unwrap();
         let saved = read(tmp.path()).unwrap();

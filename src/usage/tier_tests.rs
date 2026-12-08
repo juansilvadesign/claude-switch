@@ -49,14 +49,16 @@ fn hourly_splits_requests_by_their_own_prompt_card() {
     // Known-bads: pricing summed or average prompt tokens, or keeping both cards in one row.
     let tmp = tempfile::tempdir().unwrap();
     let rates = rates::seed();
-    metrics::write(
+    metrics::save(
         tmp.path(),
-        &ledger(vec![
-            request("a", "claude-haiku-5-5", 40_000),
-            request("b", "claude-haiku-5-5", 130_000),
-        ]),
-        &rates,
-        at(),
+        &metrics::rollup(
+            &ledger(vec![
+                request("a", "claude-haiku-5-5", 40_000),
+                request("b", "claude-haiku-5-5", 130_000),
+            ]),
+            &rates,
+            at(),
+        ),
     )
     .unwrap();
     let saved = metrics::read(tmp.path()).unwrap();
@@ -95,7 +97,7 @@ fn hourly_splits_requests_by_their_own_prompt_card() {
     let three = (0..3)
         .map(|n| request(&format!("c{n}"), "claude-haiku-5-5", 20_000))
         .collect();
-    metrics::write(tmp.path(), &ledger(three), &rates, at()).unwrap();
+    metrics::save(tmp.path(), &metrics::rollup(&ledger(three), &rates, at())).unwrap();
     let saved = metrics::read(tmp.path()).unwrap();
     assert_eq!(saved.rows.len(), 1);
     assert_eq!(saved.rows[0].requests, 3);
@@ -116,16 +118,18 @@ fn chats_splits_requests_by_prompt_card() {
     // Known-bad: per-session grouping drops the card and prices the summed tokens.
     let tmp = tempfile::tempdir().unwrap();
     let rates = rates::seed();
-    chats::write(
+    chats::save(
         tmp.path(),
-        &ledger(vec![
-            request("a", "claude-haiku-5-5", 40_000),
-            request("b", "claude-haiku-5-5", 130_000),
-        ]),
-        &Config::default(),
-        &Labels::default(),
-        &rates,
-        at(),
+        &chats::rollup(
+            &ledger(vec![
+                request("a", "claude-haiku-5-5", 40_000),
+                request("b", "claude-haiku-5-5", 130_000),
+            ]),
+            &Config::default(),
+            &Labels::default(),
+            &rates,
+            at(),
+        ),
     )
     .unwrap();
     let saved = chats::read(tmp.path()).unwrap();
@@ -160,11 +164,13 @@ fn stale_or_mismatched_tier_is_unpriced_with_a_partial_star() {
     // Known-bads: defaulting a stale row to the short card or ignoring its threshold.
     let rates = rates::seed();
     let tmp = tempfile::tempdir().unwrap();
-    metrics::write(
+    metrics::save(
         tmp.path(),
-        &ledger(vec![request("b", "claude-haiku-5-5", 130_000)]),
-        &rates,
-        at(),
+        &metrics::rollup(
+            &ledger(vec![request("b", "claude-haiku-5-5", 130_000)]),
+            &rates,
+            at(),
+        ),
     )
     .unwrap();
     let fresh = metrics::read(tmp.path()).unwrap().rows.remove(0);
@@ -205,14 +211,10 @@ fn one_card_models_keep_old_rollup_shape_and_ignore_tier() {
     let rates = rates::seed();
     let tmp = tempfile::tempdir().unwrap();
     let one = ledger(vec![request("one", "claude-opus-5-5", 40_000)]);
-    metrics::write(tmp.path(), &one, &rates, at()).unwrap();
-    chats::write(
+    metrics::save(tmp.path(), &metrics::rollup(&one, &rates, at())).unwrap();
+    chats::save(
         tmp.path(),
-        &one,
-        &Config::default(),
-        &Labels::default(),
-        &rates,
-        at(),
+        &chats::rollup(&one, &Config::default(), &Labels::default(), &rates, at()),
     )
     .unwrap();
     for file in ["hourly.json", "chats.json"] {
@@ -253,7 +255,7 @@ fn alias_uses_its_target_threshold_in_request_and_rollup() {
     let b = request("b", "acme/tiny", 130_000);
     close(rates::cost(&b, &rates).unwrap().total(), 0.027625);
     let tmp = tempfile::tempdir().unwrap();
-    metrics::write(tmp.path(), &ledger(vec![b]), &rates, at()).unwrap();
+    metrics::save(tmp.path(), &metrics::rollup(&ledger(vec![b]), &rates, at())).unwrap();
     assert_eq!(
         metrics::read(tmp.path()).unwrap().rows[0].prompt_tier,
         Some(PromptTier {

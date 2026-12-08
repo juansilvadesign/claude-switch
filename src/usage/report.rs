@@ -1,5 +1,5 @@
 use super::attribute::{Attribution, Config, Labels, Resolver, load_config, load_labels};
-use super::ledger::{IngestReport, Ledger, Session, Store};
+use super::ledger::{IngestReport, Ledger, Session, Store, write_if_changed};
 use super::parse::{ModelCost, Request};
 use super::rates::{Rates, cost, load_or_seed, read_or_seed};
 use crate::atomic;
@@ -197,7 +197,7 @@ fn write_summary(store: &Store, rows: &[ReportRow]) -> Result<()> {
             totals,
         })
         .collect::<Vec<_>>();
-    atomic::write(
+    write_if_changed(
         &store.dir.join("summary.json"),
         &serde_json::to_vec_pretty(&summary)?,
     )
@@ -210,8 +210,24 @@ pub(crate) fn refresh_summary(store: &Store, ledger: &Ledger) -> Result<Vec<Repo
     let rows = make_rows(ledger, &config, &labels, &rates);
     write_summary(store, &rows)?;
     let now = Utc::now();
-    super::metrics::write(&store.dir, ledger, &rates, now)?;
-    super::chats::write(&store.dir, ledger, &config, &labels, &rates, now)?;
+    let hourly = super::metrics::rollup(ledger, &rates, now);
+    let chats = super::chats::rollup(ledger, &config, &labels, &rates, now);
+    let old_hourly = super::metrics::read_stored(&store.dir);
+    let old_chats = super::chats::read(&store.dir);
+    let hourly_changed = old_hourly
+        .as_ref()
+        .is_none_or(|old| old.rows != hourly.rows);
+    let chats_changed = old_chats
+        .as_ref()
+        .is_none_or(|old| old.rows != chats.rows || old.projects != chats.projects);
+    let stamps_match = old_hourly
+        .as_ref()
+        .zip(old_chats.as_ref())
+        .is_some_and(|(hourly, chats)| hourly.generated_at == chats.generated_at);
+    if hourly_changed || chats_changed || !stamps_match {
+        super::metrics::save(&store.dir, &hourly)?;
+        super::chats::save(&store.dir, &chats)?;
+    }
     Ok(rows)
 }
 
@@ -219,7 +235,7 @@ fn footer(ledger: &Ledger, ingest: &IngestReport, rows: usize) -> Footer {
     Footer {
         requests_counted: rows,
         duplicates_collapsed: ledger.cursors.duplicates,
-        unreadable_lines: ledger.cursors.malformed + ingest.partial,
+        unreadable_lines: ledger.cursors.malformed + ledger.malformed_rows + ingest.partial,
         synthetic_skipped: ledger.cursors.synthetic_skipped,
         earliest_ingested: ledger
             .requests
@@ -452,7 +468,7 @@ pub fn label(store: &Store, session: &str, project: &str) -> Result<String> {
     labels
         .sessions
         .insert(session.to_string(), project.to_string());
-    atomic::write(
+    atomic::write_private(
         &store.dir.join("labels.json"),
         &serde_json::to_vec_pretty(&labels)?,
     )?;
@@ -656,10 +672,12 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
     } else {
         load_or_seed(&store.dir)?
     };
-    let mut grouped = BTreeMap::<(String, String, String), Vec<&Request>>::new();
+    let mut grouped = BTreeMap::<(&str, &str), BTreeMap<&str, Vec<&Request>>>::new();
     for row in &ledger.requests {
         grouped
-            .entry((row.profile.clone(), row.session.clone(), row.model.clone()))
+            .entry((&row.profile, &row.session))
+            .or_default()
+            .entry(&row.model)
             .or_default()
             .push(row);
     }
@@ -676,17 +694,17 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
         cost_state_sessions += 1;
         let checked_before = checked;
         let name = format!("{} {}", session.profile, session.id);
-        let session_requests = ledger
-            .requests
-            .iter()
-            .filter(|row| row.profile == session.profile && row.session == session.id)
-            .collect::<Vec<_>>();
-        if session_requests.iter().any(|row| {
-            row.web_searches > 0
-                || row.web_fetches > 0
-                || row.speed.as_deref() == Some("fast")
-                || rates.aliases.contains_key(&row.model)
-        }) {
+        let models = grouped.get(&(session.profile.as_str(), session.id.as_str()));
+        if models
+            .into_iter()
+            .flat_map(|models| models.values().flatten())
+            .any(|row| {
+                row.web_searches > 0
+                    || row.web_fetches > 0
+                    || row.speed.as_deref() == Some("fast")
+                    || rates.aliases.contains_key(&row.model)
+            })
+        {
             output.push_str(&format!(
                 "  {name}: excluded (web tools, fast, or aliased requests)\n"
             ));
@@ -694,8 +712,8 @@ pub fn verify(store: &Store) -> Result<(String, i32)> {
         }
         for (model, expected) in &state.models {
             let model_name = format!("{name} {model}");
-            let requests = grouped
-                .get(&(session.profile.clone(), session.id.clone(), model.clone()))
+            let requests = models
+                .and_then(|models| models.get(model.as_str()))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let mut rows = VerifyTokens::default();
@@ -936,6 +954,67 @@ mod tests {
         assert_eq!(exit_code, 1, "{bad}");
         assert!(bad.contains("FAIL rate check"));
         assert_eq!(fs::read(store.dir.join("rates.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn verify_preserves_output_across_profiles_and_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = ["alpha", "zeta"]
+            .into_iter()
+            .map(|profile| {
+                let directory = tmp.path().join(profile);
+                fs::create_dir_all(directory.join("projects")).unwrap();
+                Source {
+                    profile: profile.into(),
+                    directory,
+                }
+            })
+            .collect::<Vec<_>>();
+        let assistant = |profile, speed| {
+            json!({"type":"assistant","timestamp":"2030-01-01T12:00:00Z","sessionId":"shared",
+                "requestId":profile,"message":{"id":profile,"model":"claude-sonnet-5",
+                "usage":{"input_tokens":10,"output_tokens":20,"speed":speed}}})
+        };
+        let state = |session| {
+            json!({"type":"cost-state","sessionId":session,
+                "modelUsage":{"claude-sonnet-5":{"inputTokens":10,"outputTokens":20,"costUSD":0.00022}}})
+        };
+        fs::write(
+            sources[0].directory.join("projects/shared.jsonl"),
+            format!("{}\n{}\n", assistant("alpha", "standard"), state("shared")),
+        )
+        .unwrap();
+        fs::write(
+            sources[1].directory.join("projects/shared.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                assistant("zeta", "fast"),
+                state("shared"),
+                state("unflushed")
+            ),
+        )
+        .unwrap();
+        let store = Store::new(tmp.path().join("usage"), sources);
+
+        let (output, exit_code) = verify(&store).unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(
+            output,
+            concat!(
+                "Cost-state verification (API-equivalent USD):\n",
+                "  alpha shared claude-sonnet-5: OK $0.0002 vs $0.0002\n",
+                "  zeta shared: excluded (web tools, fast, or aliased requests)\n",
+                "  zeta unflushed claude-sonnet-5: no transcript requests (resumed/unflushed session)\n",
+                "Totals by class (excluded sessions are left out):\n",
+                "  equal: pairs 1; cost state $0.0002; rows $0.0002; short $0.0000 (0.0%)\n",
+                "    tokens, cost state / rows: input 10 / 10; output 20 / 20; cache write 0 / 0; cache read 0 / 0\n",
+                "  no transcript requests: pairs 1; cost state $0.0002; rows $0.0000; short $0.0002 (100.0%)\n",
+                "    tokens, cost state / rows: input 10 / 0; output 20 / 0; cache write 0 / 0; cache read 0 / 0\n",
+                "Cost-state sessions 3; checked sessions 1; rate checks 1; failed 0.\n",
+                "2 requests counted · 0 duplicates collapsed · 0 unreadable lines · 0 synthetic skipped · earliest ingested 2030-01-01 12:00 UTC\n",
+            )
+        );
     }
 
     #[test]
