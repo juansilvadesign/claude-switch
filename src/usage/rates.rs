@@ -119,19 +119,33 @@ pub fn load_or_seed(dir: &Path) -> Result<Rates> {
     if !path.exists() {
         atomic::write_once(&path, &serde_json::to_vec_pretty(&seed())?)?;
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    read_rates(&path)
 }
 
 pub fn read_or_seed(dir: &Path) -> Result<Rates> {
     let path = dir.join("rates.json");
     if path.exists() {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        read_rates(&path)
     } else {
         Ok(seed())
     }
 }
 
+fn read_rates(path: &Path) -> Result<Rates> {
+    let mut rates: Rates = serde_json::from_slice(&fs::read(path)?)?;
+    rates.add_seed_models();
+    Ok(rates)
+}
+
 impl Rates {
+    fn add_seed_models(&mut self) {
+        for (name, card) in seed().models {
+            if !self.aliases.contains_key(&name) {
+                self.models.entry(name).or_insert(card);
+            }
+        }
+    }
+
     pub fn model_rate(&self, name: &str) -> Option<&ModelRate> {
         self.models
             .get(name)
@@ -180,8 +194,9 @@ pub fn edit_alias(dir: &Path, model: &str, target: Option<&str>) -> Result<bool>
         atomic::write_once(&path, &serde_json::to_vec_pretty(&seed())?)?;
     }
     let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let rates: Rates = serde_json::from_value(raw.clone())?;
+    let mut rates: Rates = serde_json::from_value(raw.clone())?;
     if let Some(target) = target {
+        rates.add_seed_models();
         anyhow::ensure!(
             rates.models.contains_key(target),
             "unknown rates model id: {target}"
@@ -402,6 +417,59 @@ mod tests {
         // Known-bad: guessed model prefixes and standard-price fallback for fast.
         assert!(cost(&request("claude-sonnet-5-extra", None), &seed()).is_none());
         assert!(cost(&request("claude-sonnet-5", Some("fast")), &seed()).is_none());
+    }
+
+    #[test]
+    fn fallback_rates_respect_user_cards_and_aliases_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rates.json");
+        let mut user = seed();
+        user.source = "user settings".into();
+        user.models.retain(|name, _| name == "claude-sonnet-5");
+        user.models
+            .insert("claude-sonnet-5".into(), model(9.0, 0.0, 0.0, 0.0, 0.0));
+        user.aliases
+            .insert("claude-fable-5-1".into(), "claude-sonnet-5".into());
+        user.aliases
+            .insert("claude-opus-5".into(), "unavailable".into());
+        let bytes = serde_json::to_vec(&user).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        for rates in [
+            read_or_seed(tmp.path()).unwrap(),
+            load_or_seed(tmp.path()).unwrap(),
+        ] {
+            assert_eq!(rates.source, "user settings");
+            close(
+                cost(&request("claude-fable-5-2", None), &rates)
+                    .unwrap()
+                    .total(),
+                74.2,
+            );
+            close(
+                cost(&request("claude-sonnet-5", None), &rates)
+                    .unwrap()
+                    .total(),
+                9.0,
+            );
+            close(
+                cost(&request("claude-fable-5-1", None), &rates)
+                    .unwrap()
+                    .total(),
+                9.0,
+            );
+            assert!(rates.model_rate("claude-opus-5").is_none());
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        assert!(edit_alias(tmp.path(), "gateway/fable", Some("claude-fable-5-2")).unwrap());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["models"], serde_json::to_value(&user.models).unwrap());
+        let edited = read_or_seed(tmp.path()).unwrap();
+        assert_eq!(
+            edited.model_rate("gateway/fable").unwrap().standard.input,
+            8.0
+        );
     }
 
     #[test]

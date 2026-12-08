@@ -457,6 +457,20 @@ pub fn run(store: &Store, options: &Options, now: DateTime<Utc>) -> Result<Strin
         tree(&rows)
     };
     output.push_str(&footer_text(&footer));
+    if options.explain.is_some() || options.unattributed {
+        return Ok(output);
+    }
+    let missing_models: BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.cost_usd.is_none() && rates.model_rate(&row.model).is_none())
+        .map(|row| row.model.escape_default().to_string())
+        .collect();
+    if !missing_models.is_empty() {
+        output.push_str(&format!(
+            "Missing model rates in rates.json for {}. Add model cards or aliases there.\n",
+            missing_models.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
     Ok(output)
 }
 
