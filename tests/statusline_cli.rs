@@ -641,6 +641,9 @@ fn paired_rollups_survive_noop_refresh_and_display_session_data() {
     let line = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success());
     assert!(line.contains("chat") && line.contains("today"), "{line}");
+    let today = line.split_once("today").unwrap().1;
+    let today = today.split('·').next().unwrap();
+    assert!(!today.contains('('), "{line}");
     assert!(!usage.join(".refresh-attempt").exists());
 }
 
